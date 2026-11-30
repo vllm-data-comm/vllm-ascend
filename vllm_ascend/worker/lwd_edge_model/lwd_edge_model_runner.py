@@ -33,7 +33,7 @@ from vllm_ascend.distributed.lwd_data_plane.lwd_types import (
 from vllm_ascend.worker.lwd_base_model.lwd_base_model_runner import LwdBaseModelRunner
 from vllm_ascend.worker.lwd_edge_model.lwd_edge_mm_cache import LwdEdgeMmCache
 from vllm_ascend.worker.lwd_hash.lwd_hash_tables import load_tid2eid_tables
-from vllm_ascend.worker.lwd_hash.lwd_up_payload import LwdUpPayloadLayout, lwd_expert_ids_digest
+from vllm_ascend.worker.lwd_hash.lwd_up_payload import LwdUpPayloadLayout
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -285,22 +285,6 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
             expert_ids = torch.stack([table[cpu_ids] for table in self.tid2eid_tables], dim=1)
         engram_hashes = self._lwd_engram_hashes(batch_meta) if self.engram_hasher is not None else None
         payload = layout.pack(embeds, expert_ids, engram_hashes)
-        if expert_ids is not None:
-            row = 0
-            connection = connection_from(batch_meta)
-            for req_id, token_ids, start in zip(batch_meta.req_ids, batch_meta.token_ids, batch_meta.prompt_offsets):
-                rows = len(token_ids)
-                lwd_logger.error(
-                    "[LWD][hash-trace] stage=edge_source connection=%s seqno=%d req=%s "
-                    "start=%d rows=%d ids10_sha256=%s",
-                    connection,
-                    seqno,
-                    req_id,
-                    start,
-                    rows,
-                    lwd_expert_ids_digest(expert_ids[row : row + rows]),
-                )
-                row += rows
         if expert_ids is not None or engram_hashes is not None:
             lwd_logger.info(
                 "[lwd-edge] UP id-derived segments seqno=%d experts=%s engram=%s payload_numel=%d",

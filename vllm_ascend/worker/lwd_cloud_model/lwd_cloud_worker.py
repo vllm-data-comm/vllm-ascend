@@ -45,7 +45,7 @@ from vllm_ascend.worker.lwd_cloud_model.lwd_host_stage import (
     LwdHostStager,
     LwdHostStageSlotBusy,
 )
-from vllm_ascend.worker.lwd_hash.lwd_up_payload import LwdUpPayloadLayout, lwd_expert_segment_digest
+from vllm_ascend.worker.lwd_hash.lwd_up_payload import LwdUpPayloadLayout
 
 if TYPE_CHECKING:
     from typing import Any
@@ -560,31 +560,6 @@ class LwdCloudWorker(LwdWorkerBase):
                 queued,
             )
 
-    def _lwd_trace_host_expert_ids(
-        self,
-        connection: ConnectionId,
-        seqno: int,
-        published: list[tuple[str, int, int]],
-    ) -> None:
-        if not self._lwd_up_layout.hash_bytes_per_token:
-            return
-        stager = self._lwd_stager
-        assert stager is not None
-        for req_id, rows, offset in published:
-            req = stager.take_req(req_id)
-            if req is None:
-                continue
-            tail_start, tail_end = req.tail_range_at(0, offset, rows)
-            lwd_logger.error(
-                "[LWD][hash-trace] stage=cloud_host connection=%s seqno=%d req=%s start=%d rows=%d ids10_sha256=%s",
-                connection,
-                seqno,
-                req_id,
-                offset,
-                rows,
-                lwd_expert_segment_digest(req.host[tail_start:tail_end]),
-            )
-
     def _report_irecv_completions(self) -> None:
         """Publish each connection's contiguous completion prefix independently.
 
@@ -624,7 +599,6 @@ class LwdCloudWorker(LwdWorkerBase):
                 future.result()
                 stage_key = (connection, seqno)
                 published = stager.publish_received(stage_key)
-                self._lwd_trace_host_expert_ids(connection, seqno, published)
                 stager.release_if_drained(stage_key)
                 arrived = [(req_id, offset + rows) for req_id, rows, offset in published]
                 future.release_device_tensor()

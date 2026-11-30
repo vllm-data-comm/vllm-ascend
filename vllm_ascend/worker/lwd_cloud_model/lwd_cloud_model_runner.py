@@ -47,7 +47,7 @@ from vllm_ascend.worker.lwd_hash.lwd_hash_routing import (
     LwdHashRoutingState,
     hash_layer_count,
 )
-from vllm_ascend.worker.lwd_hash.lwd_up_payload import LwdUpPayloadLayout, lwd_expert_ids_digest
+from vllm_ascend.worker.lwd_hash.lwd_up_payload import LwdUpPayloadLayout
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -72,7 +72,6 @@ if TYPE_CHECKING:
 
 
 _LWD_H2D_VERIFY_ELEMENTS = 16
-_LWD_WINDOW_MIN_DEPTH = 2
 
 
 class LwdPromptWindow(NamedTuple):
@@ -834,7 +833,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
                 stager = worker._lwd_stager
                 if stager is None:
                     raise RuntimeError("[Lwd][cloud-runner] endpoint rank without host stager")
-                dev, win_idx = self._lwd_window_device(numel, min_depth=len(grouped))
+                dev, win_idx = self._lwd_window_device(numel)
                 self._lwd_stage_window(stager, connection_plan, dev, win_idx, layout)
             else:
                 dev = torch.empty(numel, dtype=torch.bfloat16, device=self.device)
@@ -890,7 +889,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         stager: LwdHostStager,
         plan: list[LwdPromptWindow],
         dev: torch.Tensor,
-        win_idx: int,
+        win_idx: int | None,
         layout: LwdUpPayloadLayout,
     ) -> None:
         """Submit host embeddings and tail segments on the dedicated H2D stream."""
@@ -898,7 +897,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         hidden_size = layout.hidden_size
         total_rows = sum(window.rows for window in plan)
         stream = self._lwd_h2d_stream()
-        used_event = self._lwd_win_used_ev[win_idx]
+        used_event = self._lwd_win_used_ev[win_idx] if win_idx is not None else None
         with torch.npu.stream(stream):
             if used_event is not None:
                 stream.wait_event(used_event)
@@ -1058,28 +1057,9 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             self._lwd_h2d_verified = False
         return stream
 
-    def _lwd_window_device(self, numel: int, min_depth: int = _LWD_WINDOW_MIN_DEPTH) -> tuple[torch.Tensor, int]:
-        """Return a rotating device window protected by a prior-use event."""
-        buffers = getattr(self, "_lwd_win_dev", None)
-        depth = max(_LWD_WINDOW_MIN_DEPTH, min_depth)
-        if buffers is not None and buffers[0].numel() >= numel:
-            while len(buffers) < depth:
-                buffers.append(torch.empty(buffers[0].numel(), dtype=torch.bfloat16, device=self.device))
-                self._lwd_win_used_ev.append(None)
-        else:
-            for event in getattr(self, "_lwd_win_used_ev", ()):
-                if event is not None:
-                    event.synchronize()
-            per_row = self.lwd_up_layout().bytes_per_token
-            budget = self.vllm_config.scheduler_config.max_num_batched_tokens
-            capacity = max(numel, per_row * budget)
-            buffers = [torch.empty(capacity, dtype=torch.bfloat16, device=self.device) for _ in range(depth)]
-            self._lwd_win_dev = buffers
-            self._lwd_win_flip = 0
-            self._lwd_win_used_ev = [None] * depth
-        win_idx = self._lwd_win_flip % len(buffers)
-        self._lwd_win_flip = (win_idx + 1) % len(buffers)
-        return buffers[win_idx][:numel], win_idx
+    def _lwd_window_device(self, numel: int) -> tuple[torch.Tensor, int | None]:
+        """Return a fresh device window owned by the UP window."""
+        return torch.empty(numel, dtype=torch.bfloat16, device=self.device), None
 
     def _lwd_stage_one_request(
         self,
@@ -1136,17 +1116,6 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             if self.lwd_hash_state is not None:
                 if expert_ids is None:
                     raise RuntimeError(f"[Lwd][cloud-runner] missing UP expert ids for {window.req_id}")
-                lwd_logger.error(
-                    "[LWD][hash-trace] stage=cloud_inject rank=%d connection=%s win_idx=%s req=%s "
-                    "start=%d rows=%d ids10_sha256=%s",
-                    dist.get_rank(),
-                    getattr(self, "_lwd_request_connections", {}).get(window.req_id),
-                    win_idx,
-                    window.req_id,
-                    window.start,
-                    window.rows,
-                    lwd_expert_ids_digest(expert_ids[row : row + window.rows]),
-                )
                 self.lwd_hash_state.add_chunk(
                     window.req_id,
                     prompt_len,
