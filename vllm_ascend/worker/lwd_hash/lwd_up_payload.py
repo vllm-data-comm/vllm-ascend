@@ -15,6 +15,7 @@ A segment is present iff its dimensions are positive.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -55,6 +56,17 @@ def _lwd_encode_int32(ids: torch.Tensor, dtype: torch.dtype, device: torch.devic
 def _lwd_decode_int32(segment: torch.Tensor) -> torch.Tensor:
     """Inverse of `_lwd_encode_int32` on the segment's device."""
     return segment.to(torch.uint8).contiguous().view(torch.int32)
+
+
+def lwd_expert_ids_digest(ids: torch.Tensor) -> str:
+    """Hash logical expert IDs without adding a device transfer on CPU inputs."""
+    cpu_ids = ids.detach().to(device="cpu", dtype=torch.int32).contiguous()
+    return hashlib.sha256(cpu_ids.view(torch.uint8).numpy().tobytes()).hexdigest()
+
+
+def lwd_expert_segment_digest(segment: torch.Tensor) -> str:
+    """Hash a wire-format expert segment after decoding it on the CPU."""
+    return lwd_expert_ids_digest(_lwd_decode_int32(segment.detach().cpu()))
 
 
 def _lwd_check_int_segment(name: str, ids: torch.Tensor | None, shape: tuple[int, ...]) -> None:

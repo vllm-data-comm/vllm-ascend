@@ -47,7 +47,7 @@ from vllm_ascend.worker.lwd_hash.lwd_hash_routing import (
     LwdHashRoutingState,
     hash_layer_count,
 )
-from vllm_ascend.worker.lwd_hash.lwd_up_payload import LwdUpPayloadLayout
+from vllm_ascend.worker.lwd_hash.lwd_up_payload import LwdUpPayloadLayout, lwd_expert_ids_digest
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1136,6 +1136,17 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             if self.lwd_hash_state is not None:
                 if expert_ids is None:
                     raise RuntimeError(f"[Lwd][cloud-runner] missing UP expert ids for {window.req_id}")
+                lwd_logger.error(
+                    "[LWD][hash-trace] stage=cloud_inject rank=%d connection=%s win_idx=%s req=%s "
+                    "start=%d rows=%d ids_sha256=%s",
+                    dist.get_rank(),
+                    getattr(self, "_lwd_request_connections", {}).get(window.req_id),
+                    win_idx,
+                    window.req_id,
+                    window.start,
+                    window.rows,
+                    lwd_expert_ids_digest(expert_ids[row : row + window.rows]),
+                )
                 self.lwd_hash_state.add_chunk(
                     window.req_id,
                     prompt_len,
