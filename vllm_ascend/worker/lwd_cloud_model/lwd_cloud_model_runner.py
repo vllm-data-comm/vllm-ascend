@@ -1337,6 +1337,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
                     spec_decode_metadata,
                     group_valid,
                     batch_req_ids,
+                    min_depth=4 * len(groups),
                 )
             if packed is None:
                 continue
@@ -1407,6 +1408,8 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         spec_decode_metadata: SpecDecodeMetadata,
         valid: np.ndarray,
         batch_req_ids: list[str],
+        *,
+        min_depth: int = 4,
     ) -> LwdDownSelection | None:
         """All-zero synchronous spec row selection and rank computation
         (vectorized; correspondence: equivalent to the is_spec branch of
@@ -1452,7 +1455,10 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         # All indices go through one pinned async H2D (a pageable
         # synchronous H2D would stall the main stream waiting for the
         # device to drain — the same lesson as seg_lens)
-        buf = self._lwd_h2d_stage_i64(np.concatenate([req_idx_np, pos_idx_np, row_sel_np, vidx_np, vlen_np]))
+        buf = self._lwd_h2d_stage_i64(
+            np.concatenate([req_idx_np, pos_idx_np, row_sel_np, vidx_np, vlen_np]),
+            min_depth=min_depth,
+        )
         n_valid = vidx_np.size
         req_d, pos_d = buf[:n_rows], buf[n_rows : 2 * n_rows]
         sel_d = buf[2 * n_rows : 3 * n_rows]
@@ -1479,19 +1485,17 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             seg_lens_host=vlen_np.tolist(),
         )
 
-    def _lwd_h2d_stage_i64(self, arr: np.ndarray) -> torch.Tensor:
-        """Async H2D staging for int64 host index arrays (pinned 4-slot
+    def _lwd_h2d_stage_i64(self, arr: np.ndarray, *, min_depth: int = 4) -> torch.Tensor:
+        """Async H2D staging for int64 host index arrays (pinned slot
         rotation + non_blocking): replaces torch.tensor(arr, device=...)
         pageable synchronous copies — those stall the main stream waiting
         for the device to drain (under MTP, the draft-propose tail).
-        Ring depth rationale mirrors the meta ring: cover batch_queue
-        depth + engine lag so a later host overwrite cannot land while
-        the previous copy is still queued.
-        Correspondence: LwdPinnedStaging.stage_to_device ≍ the original
-        hand-rolled pinned+device 4-slot pair rotation (capacity floor
-        1024 unchanged)."""
+        The default depth of four covers batch_queue depth + engine lag;
+        callers can raise it to cover multiple connection payloads in one
+        step so a later host overwrite cannot land while an earlier copy
+        is still queued. Capacity floor 1024 remains unchanged."""
         return self._lwd_staging(
             "down_index",
             dtype=torch.int64,
             min_capacity=1024,
-        ).stage_to_device(arr, arr.size)
+        ).stage_to_device(arr, arr.size, min_depth=min_depth)
