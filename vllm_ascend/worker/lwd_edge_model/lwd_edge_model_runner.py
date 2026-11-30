@@ -291,7 +291,8 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
             for req_id, token_ids, start in zip(batch_meta.req_ids, batch_meta.token_ids, batch_meta.prompt_offsets):
                 rows = len(token_ids)
                 lwd_logger.error(
-                    "[LWD][hash-trace] stage=edge_source connection=%s seqno=%d req=%s start=%d rows=%d ids_sha256=%s",
+                    "[LWD][hash-trace] stage=edge_source connection=%s seqno=%d req=%s "
+                    "start=%d rows=%d ids10_sha256=%s",
                     connection,
                     seqno,
                     req_id,

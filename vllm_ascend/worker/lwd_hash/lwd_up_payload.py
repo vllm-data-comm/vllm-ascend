@@ -58,15 +58,19 @@ def _lwd_decode_int32(segment: torch.Tensor) -> torch.Tensor:
     return segment.to(torch.uint8).contiguous().view(torch.int32)
 
 
+_LWD_TRACE_ID_COUNT = 10
+
+
 def lwd_expert_ids_digest(ids: torch.Tensor) -> str:
-    """Hash logical expert IDs without adding a device transfer on CPU inputs."""
-    cpu_ids = ids.detach().to(device="cpu", dtype=torch.int32).contiguous()
+    """Hash at most the first ten logical expert IDs."""
+    cpu_ids = ids.detach().reshape(-1)[:_LWD_TRACE_ID_COUNT].to(device="cpu", dtype=torch.int32).contiguous()
     return hashlib.sha256(cpu_ids.view(torch.uint8).numpy().tobytes()).hexdigest()
 
 
 def lwd_expert_segment_digest(segment: torch.Tensor) -> str:
-    """Hash a wire-format expert segment after decoding it on the CPU."""
-    return lwd_expert_ids_digest(_lwd_decode_int32(segment.detach().cpu()))
+    """Decode and hash at most the first ten IDs in a wire-format segment."""
+    prefix = segment.detach().reshape(-1)[: _LWD_TRACE_ID_COUNT * _LWD_INT32_BYTES]
+    return lwd_expert_ids_digest(_lwd_decode_int32(prefix.cpu()))
 
 
 def _lwd_check_int_segment(name: str, ids: torch.Tensor | None, shape: tuple[int, ...]) -> None:

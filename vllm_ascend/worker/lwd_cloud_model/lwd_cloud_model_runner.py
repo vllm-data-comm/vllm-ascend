@@ -1138,7 +1138,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
                     raise RuntimeError(f"[Lwd][cloud-runner] missing UP expert ids for {window.req_id}")
                 lwd_logger.error(
                     "[LWD][hash-trace] stage=cloud_inject rank=%d connection=%s win_idx=%s req=%s "
-                    "start=%d rows=%d ids_sha256=%s",
+                    "start=%d rows=%d ids10_sha256=%s",
                     dist.get_rank(),
                     getattr(self, "_lwd_request_connections", {}).get(window.req_id),
                     win_idx,
