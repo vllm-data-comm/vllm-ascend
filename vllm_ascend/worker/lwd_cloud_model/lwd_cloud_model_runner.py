@@ -47,11 +47,7 @@ from vllm_ascend.worker.lwd_hash.lwd_hash_routing import (
     LwdHashRoutingState,
     hash_layer_count,
 )
-from vllm_ascend.worker.lwd_hash.lwd_up_payload import (
-    LwdUpPayloadLayout,
-    lwd_expert_ids_digest,
-    lwd_expert_segment_digest,
-)
+from vllm_ascend.worker.lwd_hash.lwd_up_payload import LwdUpPayloadLayout, lwd_expert_ids_digest
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -1140,32 +1136,22 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             if self.lwd_hash_state is not None:
                 if expert_ids is None:
                     raise RuntimeError(f"[Lwd][cloud-runner] missing UP expert ids for {window.req_id}")
-                window_expert_ids = expert_ids[row : row + window.rows]
-                inject_digest = lwd_expert_ids_digest(window_expert_ids)
-                stager = getattr(getattr(self, "worker", None), "_lwd_stager", None)
-                host_req = stager.take_req(window.req_id) if stager is not None else None
-                host_digest = None
-                if host_req is not None:
-                    tail_start, tail_end = host_req.tail_range_at(0, window.start, window.rows)
-                    host_digest = lwd_expert_segment_digest(host_req.host[tail_start:tail_end])
                 lwd_logger.error(
                     "[LWD][hash-trace] stage=cloud_inject rank=%d connection=%s win_idx=%s req=%s "
-                    "start=%d rows=%d host_sha256=%s inject_sha256=%s match=%s",
+                    "start=%d rows=%d ids_sha256=%s",
                     dist.get_rank(),
                     getattr(self, "_lwd_request_connections", {}).get(window.req_id),
                     win_idx,
                     window.req_id,
                     window.start,
                     window.rows,
-                    host_digest,
-                    inject_digest,
-                    None if host_digest is None else host_digest == inject_digest,
+                    lwd_expert_ids_digest(expert_ids[row : row + window.rows]),
                 )
                 self.lwd_hash_state.add_chunk(
                     window.req_id,
                     prompt_len,
                     window.start,
-                    window_expert_ids,
+                    expert_ids[row : row + window.rows],
                 )
             output = offsets[window.req_index]
             if engram is not None:

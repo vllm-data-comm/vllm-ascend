@@ -576,7 +576,7 @@ class LwdCloudWorker(LwdWorkerBase):
                 continue
             tail_start, tail_end = req.tail_range_at(0, offset, rows)
             lwd_logger.error(
-                "[LWD][hash-trace] stage=cloud_host connection=%s seqno=%d req=%s start=%d rows=%d host_sha256=%s",
+                "[LWD][hash-trace] stage=cloud_host connection=%s seqno=%d req=%s start=%d rows=%d ids_sha256=%s",
                 connection,
                 seqno,
                 req_id,
