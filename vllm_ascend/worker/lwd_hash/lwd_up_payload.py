@@ -15,10 +15,12 @@ A segment is present iff its dimensions are positive.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
+from vllm.lwd_logger import lwd_logger
 from vllm.transformers_utils.config import get_hf_text_config
 
 from vllm_ascend.worker.lwd_hash.lwd_hash_routing import hash_layer_count
@@ -43,13 +45,74 @@ def lwd_engram_payload_dims(hf_text_config: PretrainedConfig) -> tuple[int, int]
     return len(layer_ids), num_cols
 
 
-def _lwd_encode_int32(ids: torch.Tensor, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
+def _lwd_encode_int32(
+    ids: torch.Tensor,
+    dtype: torch.dtype,
+    device: torch.device,
+    *,
+    trace_key: str = "",
+    segment: str = "",
+) -> torch.Tensor:
     """int32 ids -> one exactly representable float element per byte.
 
     The uint8 view moves to `device` before widening, so a CPU source
     crosses H2D at one byte per element rather than two.
     """
-    return ids.to(torch.int32).contiguous().view(torch.uint8).flatten().to(device).to(dtype)
+    encode_start = time.monotonic()
+    if trace_key:
+        lwd_logger.info(
+            "[LWD][up-trace] %s phase=encode_cpu_begin segment=%s "
+            "shape=%s dtype=%s device=%s pinned=%s",
+            trace_key,
+            segment,
+            tuple(ids.shape),
+            ids.dtype,
+            ids.device,
+            ids.is_cpu and ids.is_pinned(),
+        )
+    int_ids = ids.to(torch.int32).contiguous()
+    byte_ids = int_ids.view(torch.uint8).flatten()
+    if trace_key:
+        lwd_logger.info(
+            "[LWD][up-trace] %s phase=encode_cpu_end segment=%s "
+            "dur_ms=%.2f byte_elements=%d",
+            trace_key,
+            segment,
+            (time.monotonic() - encode_start) * 1000,
+            byte_ids.numel(),
+        )
+        lwd_logger.info(
+            "[LWD][up-trace] %s phase=encode_h2d_begin segment=%s",
+            trace_key,
+            segment,
+        )
+    h2d_start = time.monotonic()
+    device_ids = byte_ids.to(device)
+    if trace_key:
+        lwd_logger.info(
+            "[LWD][up-trace] %s phase=encode_h2d_end segment=%s dur_ms=%.2f",
+            trace_key,
+            segment,
+            (time.monotonic() - h2d_start) * 1000,
+        )
+        lwd_logger.info(
+            "[LWD][up-trace] %s phase=encode_cast_begin segment=%s target=%s",
+            trace_key,
+            segment,
+            dtype,
+        )
+    cast_start = time.monotonic()
+    encoded = device_ids.to(dtype)
+    if trace_key:
+        lwd_logger.info(
+            "[LWD][up-trace] %s phase=encode_end segment=%s "
+            "cast_ms=%.2f total_ms=%.2f",
+            trace_key,
+            segment,
+            (time.monotonic() - cast_start) * 1000,
+            (time.monotonic() - encode_start) * 1000,
+        )
+    return encoded
 
 
 def _lwd_decode_int32(segment: torch.Tensor) -> torch.Tensor:
@@ -155,6 +218,8 @@ class LwdUpPayloadLayout:
         embeds: torch.Tensor,
         expert_ids: torch.Tensor | None = None,
         engram_hashes: torch.Tensor | None = None,
+        *,
+        trace_key: str = "",
     ) -> torch.Tensor:
         """Pack one batch into a 1-D bf16 payload on the embeddings' device.
 
@@ -162,6 +227,7 @@ class LwdUpPayloadLayout:
             embeds: `[T, hidden_size]` bf16.
             expert_ids: int `[T, num_hash_layers, hash_top_k]`, iff that segment exists.
             engram_hashes: int `[T, num_engram_layers, num_engram_cols]`, iff that segment exists.
+            trace_key: Connection and seqno used by the debug trace.
 
         Raises:
             ValueError: A tensor is missing, unexpected, or of the wrong shape or dtype.
@@ -171,15 +237,53 @@ class LwdUpPayloadLayout:
         if embeds.ndim != 2 or embeds.shape[1] != self.hidden_size:
             raise ValueError(f"[LWD] UP embeddings shape {tuple(embeds.shape)} != [T, {self.hidden_size}]")
         num_tokens = embeds.shape[0]
+        pack_start = time.monotonic()
+        if trace_key:
+            lwd_logger.info(
+                "[LWD][up-trace] %s phase=pack_begin tokens=%d embed_numel=%d "
+                "embed_device=%s",
+                trace_key,
+                num_tokens,
+                embeds.numel(),
+                embeds.device,
+            )
         _lwd_check_int_segment("hash-MoE expert ids", expert_ids, (num_tokens, self.num_hash_layers, self.hash_top_k))
         _lwd_check_int_segment(
             "Engram hashes", engram_hashes, (num_tokens, self.num_engram_layers, self.num_engram_cols)
         )
         segments = [embeds.flatten()]
-        for ids in (expert_ids, engram_hashes):
+        for segment_name, ids in (("hash_moe", expert_ids), ("engram", engram_hashes)):
             if ids is not None:
-                segments.append(_lwd_encode_int32(ids, embeds.dtype, embeds.device))
-        return torch.cat(segments) if len(segments) > 1 else segments[0]
+                segments.append(
+                    _lwd_encode_int32(
+                        ids,
+                        embeds.dtype,
+                        embeds.device,
+                        trace_key=trace_key,
+                        segment=segment_name,
+                    )
+                )
+        if len(segments) == 1:
+            return segments[0]
+        if trace_key:
+            lwd_logger.info(
+                "[LWD][up-trace] %s phase=pack_cat_begin segments=%d numels=%s",
+                trace_key,
+                len(segments),
+                [segment.numel() for segment in segments],
+            )
+        cat_start = time.monotonic()
+        payload = torch.cat(segments)
+        if trace_key:
+            lwd_logger.info(
+                "[LWD][up-trace] %s phase=pack_end cat_ms=%.2f total_ms=%.2f "
+                "payload_numel=%d",
+                trace_key,
+                (time.monotonic() - cat_start) * 1000,
+                (time.monotonic() - pack_start) * 1000,
+                payload.numel(),
+            )
+        return payload
 
     def unpack(
         self, payload: torch.Tensor, num_tokens: int
