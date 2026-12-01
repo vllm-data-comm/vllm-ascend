@@ -389,6 +389,28 @@ class TestAscendConfig(TestBase):
         self.assertFalse(hasattr(test_vllm_config, "lwd_api_config"))
 
     @_clean_up_ascend_config
+    @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
+    def test_init_ascend_config_strips_tokenizer_obfuscation_block(self, mock_fix_incompatible_config):
+        # vLLM lifts the scheme-3.1 tokenizer-obfuscation deployment options
+        # from the `tokenizer_obfuscation` block of --additional-config onto
+        # EngineArgs fields, but the block itself stays in
+        # VllmConfig.additional_config, like lwd_config. Strip it so
+        # extra="forbid" does not reject it as a typo on hosts without
+        # vllm_omni (where unknown keys are not stripped with a warning).
+        test_vllm_config = VllmConfig()
+        test_vllm_config.additional_config = {
+            "tokenizer_obfuscation": {"artifacts": "/artifacts/startup.json"},
+        }
+        # extra="forbid" raised ValidationError before the strip entry.
+        ascend_config = init_ascend_config(test_vllm_config)
+        self.assertIsNotNone(ascend_config)
+        self.assertEqual(
+            test_vllm_config.additional_config["tokenizer_obfuscation"],
+            {"artifacts": "/artifacts/startup.json"},
+        )
+        self.assertFalse(hasattr(ascend_config, "tokenizer_obfuscation"))
+
+    @_clean_up_ascend_config
     @patch("vllm_ascend.ascend_config.logger")
     @patch("vllm_ascend.platform.NPUPlatform.check_and_update_config")
     def test_init_ascend_config_warns_unsupported_prefill_backend(self, mock_fix_incompatible_config, mock_logger):
