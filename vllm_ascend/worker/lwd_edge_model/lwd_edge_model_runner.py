@@ -92,14 +92,6 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
         self._lwd_load_tid2eid_tables()
         self.up_payload_layout = self._lwd_build_up_payload_layout()
         lwd_logger.info("[lwd-edge] UP payload layout %s", self.up_payload_layout)
-        lwd_logger.info(
-            "[LWD][up-trace] side=edge phase=runtime device=%s pin_memory=%s "
-            "torch_threads=%d torch_interop_threads=%d",
-            self.device,
-            self.pin_memory,
-            torch.get_num_threads(),
-            torch.get_num_interop_threads(),
-        )
 
     def _lwd_build_up_payload_layout(self) -> LwdUpPayloadLayout:
         """The UP segments this edge sends; the cloud derives the same from its config."""
@@ -225,56 +217,18 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
         if not batch_meta.token_ids:
             return self._lwd_watermarked_output(connection)
 
-        trace_key = f"side=edge connection={connection} seqno={seqno}"
-        trace_start = time.monotonic()
-        lwd_logger.info(
-            "[LWD][up-trace] %s phase=embed_begin reqs=%d tokens=%d "
-            "new_reqs=%d new_prompt_tokens=%d",
-            trace_key,
-            len(batch_meta.req_ids),
-            sum(len(token_ids) for token_ids in batch_meta.token_ids),
-            len(scheduler_output.scheduled_new_reqs),
-            sum(
-                len(req.prompt_token_ids or ())
-                for req in scheduler_output.scheduled_new_reqs
-            ),
-        )
-        register_start = time.monotonic()
-        self._lwd_register_engram_prompts(scheduler_output, trace_key=trace_key)
-        lwd_logger.info(
-            "[LWD][up-trace] %s phase=prompts_registered dur_ms=%.2f",
-            trace_key,
-            (time.monotonic() - register_start) * 1000,
-        )
+        execute_start = time.monotonic()
+        self._lwd_register_engram_prompts(scheduler_output)
         # Flatten all requests' prompt tokens into one batch (order = req_ids).
-        flatten_start = time.monotonic()
         flat_token_ids = [tid for token_ids in batch_meta.token_ids for tid in token_ids]
-        lwd_logger.info(
-            "[LWD][up-trace] %s phase=flatten_end dur_ms=%.2f tokens=%d",
-            trace_key,
-            (time.monotonic() - flatten_start) * 1000,
-            len(flat_token_ids),
-        )
         lwd_logger.debug("[Lwd][edge-worker] embed token_ids=%s", flat_token_ids)
-        ids_h2d_start = time.monotonic()
         token_ids_tensor = self._lwd_embed_ids_h2d(flat_token_ids)
-        lwd_logger.info(
-            "[LWD][up-trace] %s phase=ids_h2d_end dur_ms=%.2f",
-            trace_key,
-            (time.monotonic() - ids_h2d_start) * 1000,
-        )
         _t0 = time.monotonic()
         # Multimodal merge: when any request in the batch carries mm data,
         # collect vision-tower embeds for this chunk window + build the
         # is_multimodal mask and take the model's native embed_input_ids
         # merge branch; text-only batches take the original direct path.
         mm_embeds, is_mm = self._lwd_gather_mm(batch_meta, scheduler_output, model)
-        lwd_logger.info(
-            "[LWD][up-trace] %s phase=mm_gather_end dur_ms=%.2f mm_items=%d",
-            trace_key,
-            (time.monotonic() - _t0) * 1000,
-            len(mm_embeds),
-        )
         if mm_embeds:
             embeds = model.embed_input_ids(
                 token_ids_tensor,
@@ -284,19 +238,8 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
         else:
             embeds = model.embed_input_ids(token_ids_tensor)  # (total_N, H)
         _t_fwd = time.monotonic()
-        lwd_logger.info(
-            "[LWD][up-trace] %s phase=embed_forward_end dur_ms=%.2f embed_shape=%s",
-            trace_key,
-            (_t_fwd - _t0) * 1000,
-            tuple(embeds.shape),
-        )
-        payload_start = time.monotonic()
-        payload = self._lwd_build_up_payload(seqno, embeds, flat_token_ids, batch_meta)
-        lwd_logger.info(
-            "[LWD][up-trace] %s phase=payload_build_end dur_ms=%.2f payload_numel=%d",
-            trace_key,
-            (time.monotonic() - payload_start) * 1000,
-            payload.numel(),
+        payload, hash_ms, pack_ms = self._lwd_build_up_payload(
+            embeds, flat_token_ids, batch_meta
         )
 
         # mrope positions ride the control plane with the RangeNotify
@@ -313,11 +256,20 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
             tensor=payload,
             seqno=seqno,
         )
+        submit_start = time.monotonic()
         self._lwd_submit_up_send(request)
+        submitted = time.monotonic()
         lwd_logger.info(
-            "[LWD][up-trace] %s phase=send_submit_end total_ms=%.2f",
-            trace_key,
-            (time.monotonic() - trace_start) * 1000,
+            "[LWD][up-trace] side=edge connection=%s seqno=%d "
+            "phase=send_submit_end tokens=%d hash_ms=%.2f pack_ms=%.2f "
+            "submit_ms=%.2f total_ms=%.2f",
+            connection,
+            seqno,
+            len(flat_token_ids),
+            hash_ms,
+            pack_ms,
+            (submitted - submit_start) * 1000,
+            (submitted - execute_start) * 1000,
         )
         # [Lwd][perf] TTFT probes: forward = the embed forward;
         # submit_send = snapshot clone + broadcast submit (including the
@@ -336,68 +288,39 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
 
     def _lwd_build_up_payload(
         self,
-        seqno: int,
         embeds: torch.Tensor,
         flat_token_ids: list[int],
         batch_meta: LwdEmbedBatch,
-    ) -> torch.Tensor:
-        """Append the id-derived segments to the embeddings; the original
-        prompt ids stay on the edge, only table lookups and hashes travel."""
+    ) -> tuple[torch.Tensor, float, float]:
+        """Append id-derived segments and return payload/hash/pack timings."""
         layout = self.up_payload_layout
-        trace_key = f"side=edge connection={connection_from(batch_meta)} seqno={seqno}"
         expert_ids = None
         if self.tid2eid_tables:
-            expert_start = time.monotonic()
-            lwd_logger.info(
-                "[LWD][up-trace] %s phase=expert_lookup_begin tokens=%d tables=%d",
-                trace_key,
-                len(flat_token_ids),
-                len(self.tid2eid_tables),
-            )
             cpu_ids = torch.tensor(flat_token_ids, dtype=torch.int64)
             expert_ids = torch.stack([table[cpu_ids] for table in self.tid2eid_tables], dim=1)
-            lwd_logger.info(
-                "[LWD][up-trace] %s phase=expert_lookup_end dur_ms=%.2f shape=%s",
-                trace_key,
-                (time.monotonic() - expert_start) * 1000,
-                tuple(expert_ids.shape),
-            )
-        engram_hashes = None
-        if self.engram_hasher is not None:
-            hash_start = time.monotonic()
-            try:
-                engram_hashes = self._lwd_engram_hashes(batch_meta, trace_key=trace_key)
-            except Exception:
-                lwd_logger.exception(
-                    "[LWD][up-trace] %s phase=engram_hash_fail", trace_key
-                )
-                raise
-            lwd_logger.info(
-                "[LWD][up-trace] %s phase=engram_hash_end dur_ms=%.2f shape=%s",
-                trace_key,
-                (time.monotonic() - hash_start) * 1000,
-                tuple(engram_hashes.shape),
-            )
-        try:
-            payload = layout.pack(
-                embeds, expert_ids, engram_hashes, trace_key=trace_key
-            )
-        except Exception:
-            lwd_logger.exception("[LWD][up-trace] %s phase=pack_fail", trace_key)
-            raise
-        if expert_ids is not None or engram_hashes is not None:
-            lwd_logger.info(
-                "[lwd-edge] UP id-derived segments seqno=%d experts=%s engram=%s payload_numel=%d",
-                seqno,
-                None if expert_ids is None else tuple(expert_ids.shape),
-                None if engram_hashes is None else tuple(engram_hashes.shape),
-                payload.numel(),
-            )
-        return payload
+        hash_start = time.monotonic()
+        engram_hashes = self._lwd_engram_hashes(batch_meta) if self.engram_hasher is not None else None
+        hash_ms = (time.monotonic() - hash_start) * 1000
+        pack_start = time.monotonic()
+        payload = layout.pack(
+            embeds,
+            expert_ids,
+            engram_hashes,
+            expert_byte_staging=self._lwd_staging(
+                "up_expert_bytes",
+                dtype=torch.uint8,
+                min_capacity=8192,
+            ),
+            engram_byte_staging=self._lwd_staging(
+                "up_engram_bytes",
+                dtype=torch.uint8,
+                min_capacity=8192,
+            ),
+        )
+        pack_ms = (time.monotonic() - pack_start) * 1000
+        return payload, hash_ms, pack_ms
 
-    def _lwd_register_engram_prompts(
-        self, scheduler_output: SchedulerOutput, *, trace_key: str = ""
-    ) -> None:
+    def _lwd_register_engram_prompts(self, scheduler_output: SchedulerOutput) -> None:
         """Keep the full prompt of each new request for its chunks' look-back;
         released by `lwd_release_finished` only.
 
@@ -413,25 +336,9 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
                 if req_id in self._lwd_engram_prompts:
                     continue
                 raise ValueError(f"[LWD] Engram hashing needs prompt token ids, request {req_id} has none")
-            register_start = time.monotonic()
-            lwd_logger.info(
-                "[LWD][up-trace] %s phase=prompt_register_begin req=%s "
-                "prompt_tokens=%d",
-                trace_key,
-                req_id,
-                len(req_data.prompt_token_ids),
-            )
             self._lwd_engram_prompts[req_id] = torch.tensor(req_data.prompt_token_ids, dtype=torch.int64)
-            lwd_logger.info(
-                "[LWD][up-trace] %s phase=prompt_register_end req=%s dur_ms=%.2f",
-                trace_key,
-                req_id,
-                (time.monotonic() - register_start) * 1000,
-            )
 
-    def _lwd_engram_hashes(
-        self, batch_meta: LwdEmbedBatch, *, trace_key: str = ""
-    ) -> torch.Tensor:
+    def _lwd_engram_hashes(self, batch_meta: LwdEmbedBatch) -> torch.Tensor:
         """CPU int32 `[T, L, C]` Engram bucket indices of this batch's rows,
         in the same row order as the embeddings."""
         assert self.engram_hasher is not None
@@ -440,56 +347,14 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
                 f"[LWD] Engram hashing needs one prompt offset per request, got "
                 f"{len(batch_meta.prompt_offsets)} offsets for {len(batch_meta.req_ids)} requests"
             )
-        lwd_logger.info(
-            "[LWD][up-trace] %s phase=hash_batch_begin reqs=%d tokens=%d "
-            "registered_prompt_tokens=%d",
-            trace_key,
-            len(batch_meta.req_ids),
-            sum(len(token_ids) for token_ids in batch_meta.token_ids),
-            sum(
-                self._lwd_engram_prompts[req_id].numel()
-                for req_id in batch_meta.req_ids
-                if req_id in self._lwd_engram_prompts
-            ),
-        )
         chunks: list[torch.Tensor] = []
         for req_id, token_ids, start in zip(batch_meta.req_ids, batch_meta.token_ids, batch_meta.prompt_offsets):
             prompt = self._lwd_engram_prompts.get(req_id)
             if prompt is None:
                 raise ValueError(f"[LWD] no registered prompt for Engram hashing of request {req_id}")
             end = start + len(token_ids)
-            try:
-                chunks.append(
-                    self.engram_hasher.prompt_hashes(
-                        prompt,
-                        start,
-                        end,
-                        trace_key=trace_key,
-                        req_id=req_id,
-                    )
-                )
-            except Exception:
-                lwd_logger.exception(
-                    "[LWD][up-trace] %s phase=hash_request_fail req=%s "
-                    "start=%d end=%d",
-                    trace_key,
-                    req_id,
-                    start,
-                    end,
-                )
-                raise
-        lwd_logger.info(
-            "[LWD][up-trace] %s phase=hash_batch_cat_begin parts=%d",
-            trace_key,
-            len(chunks),
-        )
-        result = torch.cat(chunks)
-        lwd_logger.info(
-            "[LWD][up-trace] %s phase=hash_batch_end shape=%s",
-            trace_key,
-            tuple(result.shape),
-        )
-        return result
+            chunks.append(self.engram_hasher.prompt_hashes(prompt, start, end))
+        return torch.cat(chunks)
 
     def lwd_release_finished(self, finished_req_ids: set[str]) -> None:
         """Drop the per-request edge state of finished requests (aborted

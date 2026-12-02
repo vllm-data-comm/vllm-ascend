@@ -897,14 +897,6 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         started = time.monotonic()
         hidden_size = layout.hidden_size
         total_rows = sum(window.rows for window in plan)
-        lwd_logger.info(
-            "[LWD][up-trace] side=cloud phase=stage_window_begin "
-            "rows=%d reqs=%d win_idx=%d windows=%s",
-            total_rows,
-            len(plan),
-            win_idx,
-            [(window.req_id, window.start, window.rows) for window in plan],
-        )
         stream = self._lwd_h2d_stream()
         with torch.npu.stream(stream):
             stream.wait_event(self._lwd_win_used_ev[win_idx])
@@ -929,17 +921,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
                     tail_offsets[index] += numel
             ready_event = torch.npu.Event()
             ready_event.record(stream)
-        lwd_logger.info(
-            "[LWD][up-trace] side=cloud phase=stage_window_copies_submitted "
-            "win_idx=%d dur_ms=%.2f",
-            win_idx,
-            (time.monotonic() - started) * 1000,
-        )
         torch.npu.current_stream().wait_event(ready_event)
-        lwd_logger.info(
-            "[LWD][up-trace] side=cloud phase=stage_window_ready win_idx=%d",
-            win_idx,
-        )
         if not self._lwd_h2d_verified:
             self._lwd_verify_staged_plan(stager, plan, dev, layout)
             self._lwd_h2d_verified = True

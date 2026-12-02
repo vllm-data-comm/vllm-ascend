@@ -64,6 +64,7 @@ _LWD_EARLY_RECV_LOOP_SLEEP_S = 0.002
 _LWD_EARLY_RECV_MAX_INFLIGHT = 2
 _LWD_HOST_STAGE_SLOTS = 2
 _LWD_SHUTDOWN_TIMEOUT_S = 5.0
+_LWD_EARLY_RECV_STALL_LOG_S = 5.0
 
 
 class LwdCloudWorker(LwdWorkerBase):
@@ -222,9 +223,9 @@ class LwdCloudWorker(LwdWorkerBase):
         self._early_recv_report_pending: list[tuple[ConnectionId, int, Any]] = []
         self._early_recv_failed_connections: set[ConnectionId] = set()
         self._early_recv_current_key: tuple[ConnectionId, LwdChannelType, int] | None = None
-        self._early_recv_slot_busy_logged: set[
-            tuple[ConnectionId, LwdChannelType, int]
-        ] = set()
+        self._early_recv_wait_states: dict[
+            tuple[ConnectionId, LwdChannelType, int], tuple[str, float, float]
+        ] = {}
         self._early_recv_rr = 0
         self._early_recv_lock = threading.Lock()
         self._lwd_stager: LwdHostStager | None = None
@@ -362,6 +363,42 @@ class LwdCloudWorker(LwdWorkerBase):
         ]
         return min(candidates) if candidates else -1
 
+    def _lwd_trace_recv_wait(
+        self,
+        key: tuple[ConnectionId, LwdChannelType, int],
+        phase: str,
+    ) -> None:
+        """Rate-limit one warning while a connection head stays incomplete."""
+        now = time.monotonic()
+        previous = self._early_recv_wait_states.get(key)
+        if previous is None or previous[0] != phase:
+            self._early_recv_wait_states[key] = (phase, now, now)
+            return
+        _, started, last_logged = previous
+        elapsed = now - started
+        if (
+            elapsed < _LWD_EARLY_RECV_STALL_LOG_S
+            or now - last_logged < _LWD_EARLY_RECV_STALL_LOG_S
+        ):
+            return
+        self._early_recv_wait_states[key] = (phase, started, now)
+        connection, _channel, seqno = key
+        with self._early_recv_lock:
+            inflight = len(self._early_recv_futures)
+            queued = len(self._early_recv_pending)
+            report_backlog = len(self._early_recv_report_pending)
+        lwd_logger.warning(
+            "[LWD][up-trace] side=cloud connection=%s seqno=%d phase=%s "
+            "elapsed_s=%.3f inflight=%d queued=%d report_backlog=%d",
+            connection,
+            seqno,
+            phase,
+            elapsed,
+            inflight,
+            queued,
+            report_backlog,
+        )
+
     def _lwd_fail_early_recv_connection(self, connection: ConnectionId, seqno: int, exc: Exception) -> None:
         """Clean one failed peer and report it through the engine error ABI."""
         with self._early_recv_lock:
@@ -381,6 +418,9 @@ class LwdCloudWorker(LwdWorkerBase):
             for key in list(self._early_recv_futures):
                 if key[0] == connection:
                     self._early_recv_futures.pop(key, None)
+            for key in list(self._early_recv_wait_states):
+                if key[0] == connection:
+                    self._early_recv_wait_states.pop(key, None)
             self._early_recv_last_delivered.pop(connection, None)
             if self._early_recv_current_key is not None and self._early_recv_current_key[0] == connection:
                 self._early_recv_current_key = None
@@ -429,19 +469,8 @@ class LwdCloudWorker(LwdWorkerBase):
             )
             return
         key = (fields.connection, LwdChannelType.UP, fields.seqno)
-        self._lwd_up_trace(
-            fields.connection,
-            fields.seqno,
-            "hint_received",
-            num_tokens=fields.num_tokens,
-            reqs=len(fields.req_ids),
-            prompt_tokens=sum(fields.prompt_lens),
-        )
         with self._early_recv_lock:
             if fields.connection in self._early_recv_failed_connections:
-                self._lwd_up_trace(
-                    fields.connection, fields.seqno, "hint_drop_failed"
-                )
                 return
             if (
                 fields.seqno <= self._early_recv_last_delivered.get(fields.connection, -1)
@@ -449,45 +478,9 @@ class LwdCloudWorker(LwdWorkerBase):
                 or key in self._early_recv_reserved
                 or key in self._early_recv_pending
             ):
-                self._lwd_up_trace(
-                    fields.connection, fields.seqno, "hint_drop_duplicate"
-                )
                 return
             self._early_recv_pending[key] = hint
         self._early_recv_pump()
-        with self._early_recv_lock:
-            if key in self._early_recv_pending:
-                self._lwd_up_trace(
-                    fields.connection,
-                    fields.seqno,
-                    "recv_deferred",
-                    inflight=len(self._early_recv_futures),
-                    reserved=len(self._early_recv_reserved),
-                    queued=len(self._early_recv_pending),
-                )
-
-    @staticmethod
-    def _lwd_up_trace(
-        connection: ConnectionId,
-        seqno: int,
-        phase: str,
-        started: float | None = None,
-        **fields: Any,
-    ) -> None:
-        duration = (
-            ""
-            if started is None
-            else f" dur_ms={(time.monotonic() - started) * 1000:.2f}"
-        )
-        details = "".join(f" {key}={value}" for key, value in fields.items())
-        lwd_logger.info(
-            "[LWD][up-trace] side=cloud connection=%s seqno=%d phase=%s%s%s",
-            connection,
-            seqno,
-            phase,
-            duration,
-            details,
-        )
 
     def _lwd_submit_early_recv(self, fields: LwdRecvHintFields) -> LwdTransferFuture:
         """Plan host destinations, allocate a device slot, and submit one receive."""
@@ -495,24 +488,7 @@ class LwdCloudWorker(LwdWorkerBase):
         assert stager is not None
         numel = self._lwd_up_layout.numel(fields.num_tokens)
         stage_key = (fields.connection, fields.seqno)
-        allocate_start = time.monotonic()
-        self._lwd_up_trace(
-            fields.connection,
-            fields.seqno,
-            "recv_allocate_begin",
-            num_tokens=fields.num_tokens,
-            numel=numel,
-        )
         recv_buffer, slot = stager.allocate(stage_key, numel)
-        self._lwd_up_trace(
-            fields.connection,
-            fields.seqno,
-            "recv_allocate_end",
-            allocate_start,
-            slot=slot,
-        )
-        plan_start = time.monotonic()
-        self._lwd_up_trace(fields.connection, fields.seqno, "recv_plan_begin")
         segments = stager.plan_recv_segments(
             seqno=stage_key,
             numel=numel,
@@ -525,21 +501,8 @@ class LwdCloudWorker(LwdWorkerBase):
             refills=fields.refills,
             prefix_nonces=fields.prefix_nonces,
         )
-        self._lwd_up_trace(
-            fields.connection,
-            fields.seqno,
-            "recv_plan_end",
-            plan_start,
-            segments=len(segments),
-        )
         request = self._lwd_build_up_recv_request(fields, recv_buffer, segments, stager.allocation_event(slot))
-        submit_start = time.monotonic()
-        self._lwd_up_trace(fields.connection, fields.seqno, "submit_recv_begin")
-        future = lwd_get_data_plane().submit_recv(request)
-        self._lwd_up_trace(
-            fields.connection, fields.seqno, "submit_recv_return", submit_start
-        )
-        return future
+        return lwd_get_data_plane().submit_recv(request)
 
     def _early_recv_quota(self, connections: list[ConnectionId]) -> int:
         """Soft per-connection share; unused capacity remains work conserving."""
@@ -591,15 +554,6 @@ class LwdCloudWorker(LwdWorkerBase):
             try:
                 future = self._lwd_submit_early_recv(fields)
             except LwdHostStageSlotBusy:
-                if key not in self._early_recv_slot_busy_logged:
-                    self._early_recv_slot_busy_logged.add(key)
-                    self._lwd_up_trace(
-                        fields.connection,
-                        fields.seqno,
-                        "recv_slot_busy",
-                        num_tokens=fields.num_tokens,
-                        reqs=len(fields.req_ids),
-                    )
                 with self._early_recv_lock:
                     self._early_recv_reserved.discard(key)
                     if fields.connection not in self._early_recv_failed_connections:
@@ -609,12 +563,6 @@ class LwdCloudWorker(LwdWorkerBase):
                 blocked.add(fields.connection)
                 continue
             except Exception as exc:
-                self._lwd_up_trace(
-                    fields.connection,
-                    fields.seqno,
-                    "recv_submit_fail",
-                    error=repr(exc),
-                )
                 with self._early_recv_lock:
                     self._early_recv_reserved.discard(key)
                     if self._early_recv_current_key == key:
@@ -645,7 +593,6 @@ class LwdCloudWorker(LwdWorkerBase):
                     )
                 blocked.add(fields.connection)
                 continue
-            self._early_recv_slot_busy_logged.discard(key)
             lwd_logger.info(
                 "[Lwd][pre-recv] SUBMIT connection=%s channel=%s seqno=%d "
                 "num_tokens=%d aux_rows=%d inflight=%d queued=%d",
@@ -688,14 +635,15 @@ class LwdCloudWorker(LwdWorkerBase):
                     blocked.add(connection)
                     continue
                 if not future.done():
+                    self._lwd_trace_recv_wait(key, "hccl_recv")
                     blocked.add(connection)
                     continue
-                self._lwd_up_trace(connection, seqno, "recv_done")
                 future.result()
                 if not future.staged_done():
+                    self._lwd_trace_recv_wait(key, "host_stage")
                     blocked.add(connection)
                     continue
-                self._lwd_up_trace(connection, seqno, "staged_done")
+                self._early_recv_wait_states.pop(key, None)
                 future.result()
                 stage_key = (connection, seqno)
                 published = stager.publish_received(stage_key)

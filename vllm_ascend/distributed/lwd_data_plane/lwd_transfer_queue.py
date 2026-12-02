@@ -28,7 +28,6 @@ from typing import Any
 import torch
 import torch.distributed as dist
 from vllm.logger import logger
-from vllm.lwd_logger import lwd_logger
 
 from vllm_ascend.distributed.lwd_data_plane import lwd_channels
 from vllm_ascend.distributed.lwd_data_plane.lwd_transfer_future import LwdTransferFuture
@@ -78,33 +77,6 @@ class LwdTransferQueue:
         self._skipped: set[int] = set()
         self._abort_error: BaseException | None = None
 
-    def _up_trace(
-        self,
-        request: LwdTransferRequest,
-        phase: str,
-        started: float | None = None,
-        **fields: Any,
-    ) -> None:
-        if self.channel_type is not LwdChannelType.UP:
-            return
-        duration = (
-            ""
-            if started is None
-            else f" dur_ms={(time.monotonic() - started) * 1000:.2f}"
-        )
-        details = "".join(f" {key}={value}" for key, value in fields.items())
-        lwd_logger.info(
-            "[LWD][up-trace] connection=%s channel=%s op=%s seqno=%s "
-            "phase=%s%s%s",
-            self.connection,
-            self.channel_type.value,
-            request.op,
-            request.seqno,
-            phase,
-            duration,
-            details,
-        )
-
     # ------------------------------------------------------------------ #
     # Abort holes                                                         #
     # ------------------------------------------------------------------ #
@@ -148,18 +120,11 @@ class LwdTransferQueue:
             raise RuntimeError(
                 f"op mismatch on {self.channel_type.value} FIFO: channel carries {self.op!r}, got {request.op!r}"
             )
-        self._up_trace(request, "submit_begin", numel=request.num_elements)
         finalized = self._reap()
         self._finalize_many(finalized)
         if request.op == "send":
-            snapshot_start = time.monotonic()
-            self._up_trace(request, "snapshot_begin")
             request = self._snapshot_send(request)
-            self._up_trace(request, "snapshot_end", snapshot_start)
-        lock_start = time.monotonic()
-        self._up_trace(request, "submission_lock_begin")
         with self._submission_lock:
-            self._up_trace(request, "submission_lock_acquired", lock_start)
             if self._abort_error is not None:
                 raise RuntimeError(
                     f"channel {self.channel_type.value} {self.op} is aborted for connection {self.connection}"
@@ -220,15 +185,9 @@ class LwdTransferQueue:
                 # Duplicate submission of an already-held seqno: return
                 # the existing deferred future instead of overwriting it
                 # (its waiter would otherwise spin until timeout).
-                self._up_trace(
-                    request, "defer_duplicate", next_seqno=self._next_seqno
-                )
                 return self._held[seqno][1]
             future = LwdTransferFuture.deferred(request)
             self._held[seqno] = (request, future)
-            self._up_trace(
-                request, "defer_out_of_order", next_seqno=self._next_seqno
-            )
             logger.debug(
                 "[lwd-comm] held out-of-order %s %s seqno=%d (next=%d)",
                 self.channel_type.value,
@@ -351,13 +310,6 @@ class LwdTransferQueue:
         aux_tensor: torch.Tensor | None = None
         keepalive: Any = None
         staged_event: torch.npu.Event | None = None
-        execute_start = time.monotonic()
-        self._up_trace(
-            req,
-            "execute_begin",
-            numel=req.num_elements,
-            predecessor=None if predecessor is None else predecessor._request.seqno,
-        )
         stream = self._stream()
         # Capture the producer stream BEFORE entering the channel-stream
         # context: inside the `with` block torch.npu.current_stream() IS
@@ -369,39 +321,19 @@ class LwdTransferQueue:
         # device stream (HCCL P2P has no tags; matching order = device
         # arrival order, not host submission order).
         with torch.npu.stream(stream):
-            order_start = time.monotonic()
-            self._up_trace(req, "order_after_begin")
             self._order_after(predecessor)
-            self._up_trace(req, "order_after_end", order_start)
             if req.op == "send":
                 assert req.tensor is not None, "send requires tensor"
                 # The snapshot was produced on the producer stream; order
                 # the channel stream after it.
-                producer_start = time.monotonic()
-                self._up_trace(req, "producer_wait_begin")
                 stream.wait_stream(producer_stream)
-                self._up_trace(req, "producer_wait_end", producer_start)
-                post_start = time.monotonic()
-                self._up_trace(req, "isend_begin")
                 handles = self._post_send(req)
-                self._up_trace(req, "isend_end", post_start, handles=len(handles))
                 keepalive = (req.tensor, req.aux_tensor)
             else:
                 if req.recv_buffer_ready_event is not None:
-                    allocation_start = time.monotonic()
-                    self._up_trace(req, "recv_allocation_wait_begin")
                     stream.wait_event(req.recv_buffer_ready_event)
-                    self._up_trace(
-                        req, "recv_allocation_wait_end", allocation_start
-                    )
-                post_start = time.monotonic()
-                self._up_trace(req, "irecv_begin")
                 tensor, aux_tensor, handles = self._post_recv(req)
-                self._up_trace(req, "irecv_end", post_start, handles=len(handles))
-            bridge_start = time.monotonic()
-            self._up_trace(req, "bridge_begin", handles=len(handles))
             done_event = self._bridge_and_record(handles)
-            self._up_trace(req, "bridge_end", bridge_start)
             seed = lwd_scramble_seed_for(req) if req.op == "recv" else None
             if seed is not None:
                 # `_bridge_and_record` waits on the HCCL handle, so the recv
@@ -419,13 +351,7 @@ class LwdTransferQueue:
                 done_event.record()
             if req.op == "recv" and req.stage_segments is not None:
                 assert tensor is not None and done_event is not None
-                stage_start = time.monotonic()
-                self._up_trace(
-                    req, "stage_recv_begin", segments=len(req.stage_segments)
-                )
                 staged_event = self._stage_recv(tensor, done_event, req.stage_segments)
-                self._up_trace(req, "stage_recv_end", stage_start)
-        self._up_trace(req, "execute_end", execute_start)
         future_request = replace(req, tensor=None) if req.op == "send" else req
         if into is None:
             return LwdTransferFuture(
