@@ -43,6 +43,9 @@ if TYPE_CHECKING:
     from vllm_ascend.worker.lwd_base_model.lwd_worker_base import LwdWorkerBase
 
 
+_LWD_UP_SEND_STALL_LOG_S = 5.0
+
+
 def select_token_batch(logits: torch.Tensor, ranks: list[int]) -> list[int]:
     """Batched rank→token lookup: one sort, one D2H sync for all rows.
 
@@ -67,8 +70,11 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
         super().__init__(vllm_config, device, worker)
         self.mm_cache = LwdEdgeMmCache()
         self.tid2eid_tables: list[torch.Tensor] = []
-        self._lwd_up_send_inflight: dict[ConnectionId, deque[tuple[int, LwdTransferFuture]]] = {}
+        self._lwd_up_send_inflight: dict[
+            ConnectionId, deque[tuple[int, LwdTransferFuture, float]]
+        ] = {}
         self._lwd_up_send_watermarks: dict[ConnectionId, int] = {}
+        self._lwd_up_send_wait_states: dict[ConnectionId, tuple[int, float]] = {}
         # Read the original checkpoint config directly: the cloud holds the
         # Engram tables, while the edge only needs their hash layout.
         self.engram_hasher = LwdEngramHasher.from_model_config(self.model_config)
@@ -156,17 +162,52 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
 
     def _lwd_submit_up_send(self, request: LwdTransferRequest) -> None:
         future = self.worker.comm_service.submit_send(request)
+        submitted_at = time.monotonic()
         pending = self._lwd_up_send_inflight.setdefault(request.connection, deque())
-        pending.append((request.seqno, future))
+        pending.append((request.seqno, future, submitted_at))
 
     def _lwd_pop_completed_up_sends(self) -> None:
         """Advance each connection watermark across its successful FIFO prefix."""
         for connection, pending in self._lwd_up_send_inflight.items():
             while pending and pending[0][1].done():
-                seqno, future = pending[0]
+                seqno, future, _ = pending[0]
                 future.result()
                 pending.popleft()
                 self._lwd_up_send_watermarks[connection] = seqno
+            if not pending:
+                self._lwd_up_send_wait_states.pop(connection, None)
+                continue
+            seqno, _, submitted_at = pending[0]
+            self._lwd_trace_up_send_wait(connection, seqno, submitted_at, len(pending))
+
+    def _lwd_trace_up_send_wait(
+        self,
+        connection: ConnectionId,
+        seqno: int,
+        submitted_at: float,
+        inflight: int,
+    ) -> None:
+        now = time.monotonic()
+        state = self._lwd_up_send_wait_states.get(connection)
+        if state is None or state[0] != seqno:
+            state = (seqno, submitted_at)
+            self._lwd_up_send_wait_states[connection] = state
+        elapsed = now - submitted_at
+        if (
+            elapsed < _LWD_UP_SEND_STALL_LOG_S
+            or now - state[1] < _LWD_UP_SEND_STALL_LOG_S
+        ):
+            return
+        self._lwd_up_send_wait_states[connection] = (seqno, now)
+        lwd_logger.warning(
+            "[LWD][up-trace] side=edge connection=%s seqno=%d "
+            "phase=send_wait elapsed_s=%.3f inflight=%d send_watermark=%d",
+            connection,
+            seqno,
+            elapsed,
+            inflight,
+            self._lwd_up_send_watermarks.get(connection, -1),
+        )
 
     def _lwd_watermarked_output(self, connection: ConnectionId | None = None) -> ModelRunnerOutput:
         self._lwd_pop_completed_up_sends()
