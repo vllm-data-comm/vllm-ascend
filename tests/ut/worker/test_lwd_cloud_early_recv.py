@@ -111,6 +111,7 @@ def load_worker_methods():
         "_lwd_up_post_recvs",
         "_lwd_cloud_flush_finished",
         "lwd_attach_runtime_connection_mqs",
+        "lwd_reset_peer_connection",
     }
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef))
     cls.bases = [ast.Name(id="Base", ctx=ast.Load())]
@@ -911,3 +912,35 @@ def test_runtime_attach_connection_mqs_uses_zero_arg_report_factory(worker, monk
     assert report_calls == [()]
     assert worker.lwd_attach_runtime_connection_mqs(OTHER_CONNECTION, "hint-handle") == "done-handle"
     assert report_calls == [()]
+
+
+def test_sidecar_reregistration_allows_reused_seqno_zero(worker, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An idle edge restart must clear the completed old stream before a new seqno 0."""
+    start_early_irecv(worker, make_hint(0, ["old"], [2], [0], [2]))
+    worker._report_irecv_completions()
+    assert worker._early_recv_last_delivered[DEFAULT_CONNECTION] == 0
+
+    resets = []
+    host_channels = types.ModuleType("vllm_ascend.distributed.lwd_data_plane.host.lwd_host_channels")
+    host_channels.lwd_reset_peer_connection = lambda connection: resets.append(connection)
+    host_package = types.ModuleType("vllm_ascend.distributed.lwd_data_plane.host")
+    host_package.__path__ = []
+    host_package.lwd_host_channels = host_channels
+    monkeypatch.setitem(sys.modules, host_package.__name__, host_package)
+    monkeypatch.setitem(sys.modules, host_channels.__name__, host_channels)
+
+    worker._early_recv_report_pending = [(DEFAULT_CONNECTION, 0, "old-report")]
+    assert worker.lwd_reset_peer_connection(OTHER_CONNECTION) is None
+    assert resets == []
+    assert worker.lwd_reset_peer_connection(DEFAULT_CONNECTION) is True
+    assert worker._early_recv_report_pending == []
+    worker._report_irecv_completions()
+    start_early_irecv(worker, make_hint(0, ["new"], [2], [0], [2]))
+    worker._report_irecv_completions()
+
+    assert resets == [DEFAULT_CONNECTION]
+    assert len(worker._data_plane.requests) == 2
+    assert worker._irecv_done_mqs[DEFAULT_CONNECTION].items[-1] == (
+        (DEFAULT_CONNECTION, lwd_types.LwdChannelType.UP, 0),
+        [("new", 2)],
+    )

@@ -411,7 +411,9 @@ class LwdCloudWorker(LwdWorkerBase):
 
                 self._lwd_up_src_ranks[connection_id] = get_tp_group().ranks[0]
 
-        if not lwd_host_channels._UCX_LISTENERS:
+        if not lwd_host_channels.lwd_host_has_io():
+            # Endpoint ownership is IO ownership; sidecar keeps listeners in
+            # the daemon rather than in this Worker process.
             return None  # not the endpoint Worker; state already extended
         result = lwd_host_channels.lwd_add_runtime_connection(conn)
         if result is True:
@@ -423,6 +425,27 @@ class LwdCloudWorker(LwdWorkerBase):
                     connection_id,
                 )
         return result
+
+    def lwd_reset_peer_connection(self, connection_id: ConnectionId) -> bool | None:
+        """Reset an idle sidecar connection after its edge re-registers.
+
+        The daemon protocol has no restart event. The cloud control plane's
+        fresh registration is therefore the authoritative Edge incarnation
+        boundary. Only the endpoint worker owning early receive acts; other
+        TP ranks return None. Logical invalidation happens before the data-plane
+        reset so no old hint can be submitted between the two steps.
+        """
+        if connection_id not in self._lwd_early_recv_connections:
+            return None
+        self.drop_connection_early_recv(connection_id)
+        from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
+
+        lwd_host_channels.lwd_reset_peer_connection(connection_id)
+        lwd_logger.info(
+            "[LWD][pre-recv] sidecar peer reset connection=%s",
+            connection_id,
+        )
+        return True
 
     def _lwd_early_recv_loop(self) -> None:
         """Comm thread body: take hints -> pre-post recvs; poll futures ->
@@ -512,6 +535,7 @@ class LwdCloudWorker(LwdWorkerBase):
         for key in list(self._early_recv_pending):
             if key[0] == connection:
                 self._early_recv_pending.pop(key, None)
+        self._early_recv_report_pending = [item for item in self._early_recv_report_pending if item[0] != connection]
         self._early_recv_last_delivered.pop(connection, None)
 
     def drop_connection_early_recv(self, connection: ConnectionId) -> None:
