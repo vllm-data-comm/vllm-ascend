@@ -24,6 +24,7 @@ from vllm.distributed.parallel_state import (
     get_tp_group,
 )
 from vllm.lwd_logger import lwd_logger
+from vllm.v1.lwd_observability import lwd_observability
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
 # ops must initialize before the model_runner chain, otherwise device_op
@@ -445,6 +446,15 @@ class LwdCloudWorker(LwdWorkerBase):
             "attached" if any(mq is not None for mq in self._irecv_hint_mqs.values()) else "none",
         )
         while not self._lwd_early_recv_stop.is_set():
+            if lwd_observability.enabled:
+                lwd_observability.heartbeat(
+                    "pre_recv",
+                    state=(
+                        f"pending={len(self._early_recv_pending)} "
+                        f"inflight={len(self._early_recv_futures)} "
+                        f"failed={len(self._early_recv_failed_connections)}"
+                    ),
+                )
             # Per-iteration snapshot: runtime-added connections (C-4)
             # join the loop on the next tick. tuple(dict.items())
             # completes in C — a Python-level iteration would raise on
@@ -612,6 +622,7 @@ class LwdCloudWorker(LwdWorkerBase):
 
     def _lwd_fail_early_recv_connection(self, connection: ConnectionId, seqno: int, exc: Exception) -> None:
         """Permanently isolate one failed peer and safely drain its receives."""
+        lwd_observability.request_snapshot(f"PRE_RECV_FAILURE connection={connection} seqno={seqno}")
         with self._early_recv_lock:
             if connection in self._early_recv_failed_connections:
                 return
@@ -802,6 +813,12 @@ class LwdCloudWorker(LwdWorkerBase):
                 inflight,
                 queued,
             )
+            if lwd_observability.enabled:
+                lwd_observability.heartbeat(
+                    "pre_recv",
+                    progress=True,
+                    state=f"SUBMIT connection={fields.connection} seqno={fields.seqno}",
+                )
 
     def _report_irecv_completions(self) -> None:
         """Publish each connection's contiguous completion prefix independently.
@@ -883,6 +900,12 @@ class LwdCloudWorker(LwdWorkerBase):
                 arrived,
                 backlog,
             )
+            if lwd_observability.enabled:
+                lwd_observability.heartbeat(
+                    "pre_recv",
+                    progress=True,
+                    state=f"REPORT connection={connection} seqno={seqno}",
+                )
         # One flush per pass covers the whole pending FIFO in order: last
         # pass's leftovers, this pass's reports, and any error a fail path
         # queued during the loop above.

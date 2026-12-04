@@ -16,6 +16,7 @@ from vllm.distributed.lwd.lwd_transfer_queue import (
 )
 from vllm.distributed.lwd.lwd_types import LwdChannelType, LwdTransferRequest
 from vllm.logger import logger
+from vllm.v1.lwd_observability import lwd_observability
 
 from vllm_ascend.distributed.lwd_data_plane import lwd_channels
 
@@ -33,6 +34,8 @@ class LwdTransferQueue(LwdBaseTransferQueue):
         aux_tensor: torch.Tensor | None = None
         keepalive: Any = None
         staged_event: torch.npu.Event | None = None
+        future_request = replace(req, tensor=None) if req.op == "send" else req
+        future = into or LwdTransferFuture(future_request, [], None)
         stream = self._stream()
         producer_stream = torch.npu.current_stream()
         with torch.npu.stream(stream):
@@ -41,11 +44,13 @@ class LwdTransferQueue(LwdBaseTransferQueue):
                 assert req.tensor is not None, "send requires tensor"
                 stream.wait_stream(producer_stream)
                 handles = self._post_send(req)
+                future._mark_posted()
                 keepalive = (req.tensor, req.aux_tensor)
             else:
                 if req.recv_buffer_ready_event is not None:
                     stream.wait_event(req.recv_buffer_ready_event)
                 tensor, aux_tensor, handles = self._post_recv(req)
+                future._mark_posted()
             done_event = self._bridge_and_record(handles)
             seed = lwd_scramble_seed_for(req) if req.op == "recv" else None
             if seed is not None:
@@ -60,18 +65,7 @@ class LwdTransferQueue(LwdBaseTransferQueue):
             if req.op == "recv" and req.stage_segments is not None:
                 assert tensor is not None and done_event is not None
                 staged_event = self._stage_recv(tensor, done_event, req.stage_segments)
-        future_request = replace(req, tensor=None) if req.op == "send" else req
-        if into is None:
-            return LwdTransferFuture(
-                request=future_request,
-                handles=handles,
-                done_event=done_event,
-                tensor=tensor,
-                keepalive=keepalive,
-                aux_tensor=aux_tensor,
-                staged_event=staged_event,
-            )
-        into._bind(
+        future._bind(
             handles=handles,
             done_event=done_event,
             tensor=tensor,
@@ -79,7 +73,7 @@ class LwdTransferQueue(LwdBaseTransferQueue):
             aux_tensor=aux_tensor,
             staged_event=staged_event,
         )
-        return into
+        return future
 
     def _stream(self) -> Any:
         return lwd_channels.lwd_get_channel_stream(
