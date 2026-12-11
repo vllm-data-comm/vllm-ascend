@@ -154,21 +154,42 @@ def _lwd_probe_channel(
         raise RuntimeError(f"channel group backend must be hccl, got {backend}")
     my_rank = dist.get_rank()
     dp_idx = connection.dp_idx
+    op = "isend" if is_sender else "irecv"
+    logger.info(
+        "[LWD] channel probe begin: connection=%s channel=%s my_rank=%d peer=%d op=%s",
+        connection,
+        channel,
+        my_rank,
+        peer,
+        op,
+    )
     stream = _LWD_CHANNEL_STREAMS[(connection, channel)]
     with torch.npu.stream(stream):
         if is_sender:
             # The frame is the identity proof; the sender only needs the op done.
             payload = lwd_probe_frame(my_rank, dp_idx, channel)
             handle = dist.isend(payload, dst=peer, group=group)
-            if not lwd_probe_wait(handle):
-                return _ChannelProbeResult(_ProbeOutcome.TIMEOUT, _lwd_probe_timeout_detail(connection, channel, peer))
-            return _ChannelProbeResult(_ProbeOutcome.OK)
-        # Zero-filled buffer: a no-op irecv or a stale frame fails the [0] magic
-        # check (magic is 90, so an all-zero frame is never a legal one).
-        payload = torch.zeros_like(lwd_probe_frame(peer, dp_idx, channel))
-        handle = dist.irecv(payload, src=peer, group=group)
+        else:
+            # Zero-filled buffer: a no-op irecv or a stale frame fails the [0] magic
+            # check (magic is 90, so an all-zero frame is never a legal one).
+            payload = torch.zeros_like(lwd_probe_frame(peer, dp_idx, channel))
+            handle = dist.irecv(payload, src=peer, group=group)
+        logger.info(
+            "[LWD] channel probe posted: connection=%s channel=%s my_rank=%d peer=%d op=%s",
+            connection,
+            channel,
+            my_rank,
+            peer,
+            op,
+        )
         if not lwd_probe_wait(handle):
-            return _ChannelProbeResult(_ProbeOutcome.TIMEOUT, _lwd_probe_timeout_detail(connection, channel, peer))
+            detail = (
+                f"{_lwd_probe_timeout_detail(connection, channel, peer)} "
+                f"work_started={handle.is_started()} work_completed={handle.is_completed()}"
+            )
+            return _ChannelProbeResult(_ProbeOutcome.TIMEOUT, detail)
+        if is_sender:
+            return _ChannelProbeResult(_ProbeOutcome.OK)
         # The poll above only observed completion; the CPU must sync before
         # reading the received buffer.
         torch.npu.synchronize()
@@ -221,7 +242,9 @@ def lwd_warm_up_channels() -> None:
                 # backend): probing on it only manufactures untraceable
                 # paths, so treat it like a TIMEOUT and stop posting ops.
                 # BaseException keeps propagating.
-                failures.append(f"[connection={connection} channel={channel.value}] probe raised: {exc!r}")
+                detail = f"[connection={connection} channel={channel.value}] probe raised: {exc!r}"
+                failures.append(detail)
+                logger.warning("[LWD] channel probe local failure: my_rank=%d %s", my_rank, detail)
                 aborted = True
                 skipped = [f"{ep.connection_id}/{ch.value}" for ep, ch in planned[index + 1 :]]
                 break
@@ -235,6 +258,7 @@ def lwd_warm_up_channels() -> None:
                 )
                 continue
             failures.append(result.detail)
+            logger.warning("[LWD] channel probe local failure: my_rank=%d %s", my_rank, result.detail)
             if result.outcome is _ProbeOutcome.TIMEOUT:
                 # The channel is wedged: the peer times out symmetrically,
                 # so stop posting ops entirely.
@@ -249,7 +273,16 @@ def lwd_warm_up_channels() -> None:
         )
     # Verdict over the CPU/gloo group, never through the suspected HCCL
     # channels; every rank (endpoints and non-endpoints) must reach this.
-    if not lwd_probe_aggregate(not failures, get_world_group().cpu_group):
+    logger.info(
+        "[LWD] channel probe aggregating: my_rank=%d local_ok=%s aborted=%s skipped=%d",
+        dist.get_rank(),
+        not failures,
+        aborted,
+        len(skipped),
+    )
+    fleet_ok = lwd_probe_aggregate(not failures, get_world_group().cpu_group)
+    logger.info("[LWD] channel probe aggregate returned: my_rank=%d fleet_ok=%s", dist.get_rank(), fleet_ok)
+    if not fleet_ok:
         detail = "; ".join(failures) or "remote rank(s) reported probe failure"
         logger.error("[LWD] channel probe failed: %s", detail)
         if not aborted:
