@@ -12,7 +12,7 @@ from vllm.v1.worker.gpu.lwd.cloud_input import (
     LwdStagedWindow,
 )
 
-from vllm_ascend.worker.lwd_cloud_model.lwd_embed_lookup import LwdEmbedLookup
+from vllm_ascend.worker.lwd_cloud_model.lwd_embed_lookup import LWD_NO_EMBED_ROW, LwdEmbedLookup
 from vllm_ascend.worker.lwd_cloud_model.lwd_engram_inputs import LwdEngramDims, LwdEngramInputs
 from vllm_ascend.worker.lwd_cloud_model.lwd_host_stage import LwdReqEmbed
 from vllm_ascend.worker.lwd_cloud_model.v2.cloud_input import LwdAscendCloudInputAssembler
@@ -43,6 +43,55 @@ def test_engram_record_starts_with_a_prefix_hit_chunk() -> None:
     record = inputs._records["req"]
     assert record.tail_complete
     assert record.tail_cells.tolist() == [3, 2]
+
+
+def test_embed_lookup_answers_on_the_device_and_reports_misses() -> None:
+    weight = torch.tensor([[0.0, 1.0], [2.0, 3.0]], dtype=torch.bfloat16)
+    lookup = LwdEmbedLookup(weight, vocab_start=0, vocab_size=2)
+
+    ids = lookup.lookup(weight.clone())
+    assert ids.tolist() == [0, 1]
+    assert ids.device == weight.device
+    # A row no table row equals stays a miss, and the filler row is a real
+    # table row, so a slot whose answer is not read never counts as one.
+    missing = torch.tensor([[9.0, 9.0], [2.0, 3.0]], dtype=torch.bfloat16)
+    assert lookup.lookup(missing).tolist() == [LWD_NO_EMBED_ROW, 1]
+    assert lookup.lookup(lookup.filler_row.unsqueeze(0)).tolist() == [0]
+
+
+def test_engram_tail_row_outside_the_table_leaves_an_empty_cell() -> None:
+    weight = torch.tensor([[0.0, 1.0], [2.0, 3.0]], dtype=torch.bfloat16)
+    dims = LwdEngramDims(
+        num_layers=1,
+        num_hash_cols=1,
+        max_ngram_size=3,
+        image_token_id=10,
+        image_pad_token_id=11,
+    )
+    inputs = LwdEngramInputs(
+        dims,
+        torch.device("cpu"),
+        LwdEmbedLookup(weight, vocab_start=0, vocab_size=2),
+        max_num_tokens=2,
+        max_num_reqs=2,
+        num_spec_tokens=0,
+    )
+
+    # A row the cloud's table does not hold: the edge and the cloud disagree.
+    foreign = torch.tensor([[4.0, 5.0], [2.0, 3.0]], dtype=torch.bfloat16)
+    inputs.add_prompt_chunk("foreign", start=0, prompt_len=2, spans=[], embeds=foreign)
+
+    assert inputs._records["foreign"].tail_cells.tolist() == [1, LWD_NO_EMBED_ROW]
+    readback, req_id, prompt_len, rows = inputs._tail_miss_report
+    assert (req_id, prompt_len, rows) == ("foreign", 2, 2)
+    assert readback[0].item() == 1
+
+    # The next fill reports the previous one: its readback is already on the
+    # host, so reporting it costs that step nothing.
+    inputs.add_prompt_chunk("local", start=0, prompt_len=2, spans=[], embeds=weight)
+
+    assert inputs._records["local"].tail_cells.tolist() == [1, 0]
+    assert inputs._tail_miss_report[1] == "local"
 
 
 def _stage_v2_engram_prompt() -> tuple[LwdAscendCloudInputAssembler, LwdEngramInputs]:
