@@ -89,7 +89,9 @@ def test_sending_thread_merges_tp_private_and_pp_common_metadata() -> None:
     second = make_transfer_metadata(te_rpc_port=9001, local_ip="10.0.0.2", base_addrs=[[2000]])
 
     thread = make_sending_thread({0: first, 1: second}, tp_size=2)
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
 
     assert decoded.use_kv_pp is False
     pp_metadata = decoded.metadata_by_pp_rank[0]
@@ -124,7 +126,9 @@ def test_sending_thread_merges_layer_split_metadata_by_name() -> None:
     )
 
     thread = make_sending_thread({0: tp0, 1: tp1}, tp_size=2, use_kv_pp=True)
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
 
     assert decoded.use_kv_pp is True
     pp_metadata = decoded.metadata_by_pp_rank[0]
@@ -173,7 +177,9 @@ def test_sending_thread_aligns_different_tp_layer_orders() -> None:
     )
 
     thread = make_sending_thread({0: tp0, 1: tp1}, tp_size=2)
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
 
     pp_metadata = decoded.metadata_by_pp_rank[0]
     assert pp_metadata.layer_names == ["layer.0", "layer.1"]
@@ -191,7 +197,9 @@ def test_sending_thread_accepts_pp_aware_keys() -> None:
     pp1 = make_transfer_metadata(layer_names=["pp1.layer"], base_addrs=[[3000]])
 
     thread = make_sending_thread({(0, 0): pp0, (1, 0): pp1}, pp_size=2)
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
 
     assert decoded.metadata_by_pp_rank[0].layer_names == ["pp0.layer"]
     assert decoded.metadata_by_pp_rank[1].layer_names == ["pp1.layer"]
@@ -209,7 +217,9 @@ def test_sending_thread_groups_kvpp_layers_across_all_pcp_tp_workers() -> None:
         )
 
     thread = make_sending_thread(metadata, tp_size=2, pcp_size=2, use_kv_pp=True)
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
 
     pp_metadata = decoded.metadata_by_pp_rank[0]
     assert decoded.use_kv_pp
@@ -233,7 +243,9 @@ def test_sending_thread_uses_configured_kvpp_when_worker_layers_match() -> None:
     }
 
     thread = make_sending_thread(metadata, tp_size=2, pcp_size=2, use_kv_pp=True)
-    decoded = msgspec.msgpack.decode(thread.encoded_metadata, type=MooncakeTransferMetadataGroups)
+    decoded: MooncakeTransferMetadataGroups = msgspec.msgpack.decode(
+        thread.encoded_metadata, type=MooncakeTransferMetadataGroups
+    )
 
     assert decoded.use_kv_pp
 
@@ -479,6 +491,52 @@ def test_zero_external_tokens_acknowledges_without_worker_transfer() -> None:
     scheduler._recving_thread.add_request.assert_called_once_with("10.0.0.1", 6000, "request-p")
 
 
+def test_request_finished_acks_unallocated_remote_prefill() -> None:
+    scheduler = make_pull_scheduler()
+    scheduler._recving_thread = MagicMock()
+    request = make_request(
+        request_id="request-d",
+        status=RequestStatus.FINISHED_ABORTED,
+        kv_transfer_params={
+            "do_remote_prefill": True,
+            "remote_host": "10.0.0.1",
+            "remote_port": 6000,
+            "remote_request_id": "request-p",
+            "remote_block_ids": ([20, 21],),
+        },
+    )
+
+    delay_free, params = scheduler.request_finished(request, ([],))
+
+    assert delay_free is False
+    assert params is None
+    assert request.kv_transfer_params["do_remote_prefill"] is False
+    scheduler._recving_thread.add_request.assert_called_once_with("10.0.0.1", 6000, "request-p")
+    assert "request-d" not in scheduler._reqs_need_recv
+
+
+def test_request_finished_does_not_ack_prefill_already_queued_for_workers() -> None:
+    scheduler = make_pull_scheduler()
+    scheduler._recving_thread = MagicMock()
+    request = make_request(
+        request_id="request-d",
+        status=RequestStatus.FINISHED_ABORTED,
+        kv_transfer_params={
+            "do_remote_prefill": False,
+            "remote_host": "10.0.0.1",
+            "remote_port": 6000,
+            "remote_request_id": "request-p",
+        },
+    )
+    scheduler._reqs_need_recv["request-d"] = (request, ([10],), ([10],), 16)
+
+    delay_free, params = scheduler.request_finished(request, ([],))
+
+    assert (delay_free, params) == (False, None)
+    scheduler._recving_thread.add_request.assert_not_called()
+    assert scheduler._reqs_need_recv["request-d"][3] == 16
+
+
 def test_request_finished_delays_blocks_and_builds_remote_params() -> None:
     scheduler = make_pull_scheduler()
     scheduler._sending_thread = MagicMock()
@@ -553,6 +611,7 @@ def test_truncate_request_for_prefill_is_idempotent_for_token_ids() -> None:
         max_tokens=8,
     )
 
+    request.block_hashes = ["full-prompt-hash"]
     scheduler._truncate_request_for_prefill(request)
     scheduler._truncate_request_for_prefill(request)
 
@@ -561,6 +620,7 @@ def test_truncate_request_for_prefill_is_idempotent_for_token_ids() -> None:
     assert request.num_prompt_tokens == 2
     assert request.max_tokens == 1
     assert request.kv_transfer_params["_p_side_truncated"] is True
+    assert request.block_hashes == [(1, 2)]
 
 
 def test_truncate_request_for_prefill_supports_prompt_embeddings() -> None:
