@@ -32,7 +32,13 @@ from vllm.platforms import Platform, PlatformEnum
 # todo: please remove it when solve cuda hard code in vllm
 os.environ["VLLM_DISABLE_SHARED_EXPERTS_STREAM"] = "1"
 
-from vllm_ascend.ascend_config import KVPPConfig, StairConfig, get_ascend_config, init_ascend_config
+from vllm_ascend.ascend_config import (
+    KVPPConfig,
+    StairConfig,
+    get_ascend_config,
+    init_ascend_config,
+    is_draft_config_context,
+)
 from vllm_ascend.device.hardware_profile import (
     AttentionBackendFamily,
     HardwareCapability,
@@ -318,6 +324,9 @@ class NPUPlatform(Platform):
             # vLLM resolves this import path to the backend class.
             return "vllm_ascend.attention.fa_v1.AscendFlashAttentionBackend"
 
+        if _validate_minimax_ecosystem_fa3(backend_key, attn_selector_config):
+            return "vllm_ascend.attention.flash_attention_v3.AscendFlashAttentionBackend"
+
         backend_map = {
             (True, False, False): "vllm_ascend.attention.mla_v1.AscendMLABackend",
             (False, False, False): "vllm_ascend.attention.attention_v1.AscendAttentionBackend",
@@ -348,6 +357,13 @@ class NPUPlatform(Platform):
             if pcp_backend is None:
                 raise NotImplementedError(f"Ascend MRV2 PCP does not support attention backend {backend_key}.")
             return pcp_backend
+
+        # B1 paged verify: the head_dim=512 MTP verify step cannot be captured
+        # by the default TND/PA paths on Model Runner V2, so give exactly that
+        # geometry a dedicated backend that captures it as a FIA-v2 BNSD paged
+        # op. Everything else keeps the default backend below.
+        if _want_b1_paged_verify(attn_selector_config):
+            return "vllm_ascend.attention.attention_v2_b1.AscendB1AttentionBackend"
 
         return backend_map[backend_key]
 
@@ -468,6 +484,21 @@ class NPUPlatform(Platform):
         # Phase 2 is for hybrid models, Phase 3 for mixed KV dtypes, and the mamba handling
         # below is gated on mamba_cache_mode; none of those is a DeepSeek V4 configuration.
         if model_config is not None and model_config.hf_config.model_type == "deepseek_v4":
+            return
+
+        # DeepSeek V4.1 keys its page geometry on the physical block size as well, and
+        # its cache specs are built with the size refresh_block_size() settled before
+        # the model is constructed. The parent's Phase 1 would replace that size with
+        # one derived from get_supported_kernel_block_sizes(); the V4.1 cache backend
+        # does not override that call, so it answers with the default 16 while the
+        # allocated cache keeps the settled size. AscendDSAV41MetadataBuilder then
+        # rebuilds the V4.1 MLA spec from the worker's *current* cache_config.block_size,
+        # so the metadata would describe a different page geometry (rows per page and
+        # the resulting sparse coordinates) than the cache it is applied to.
+        # Phase 2 is for hybrid models, Phase 3 for mixed KV dtypes, and the mamba
+        # handling below is gated on mamba_cache_mode; none of those is a DeepSeek V4.1
+        # configuration either. Keep the settled size, exactly as for DeepSeek V4.
+        if model_config is not None and _get_deepseek_v4_variant(model_config) == "V4.1":
             return
 
         super().update_block_size_for_backend(vllm_config)
@@ -615,6 +646,10 @@ class NPUPlatform(Platform):
         # (fused MC2 exclusivity + scheduler extension policies)
         # ascend_config is only used for verification, this object must NOT be modified here
         ascend_config = init_ascend_config(vllm_config)
+        # The attention-backend memo is keyed by geometry alone, so an opted-in
+        # engine must not inherit B1 from a sibling engine with a different
+        # speculative mode. See _reset_b1_attn_backend_cache.
+        _reset_b1_attn_backend_cache(ascend_config)
         _validate_deepseek_v4_tp_config(vllm_config)
         _check_ascend_config(vllm_config, ascend_config)
 
@@ -1109,7 +1144,13 @@ def _validate_eplb_config(vllm_config: VllmConfig) -> None:
                 sorted(_V2_EPLB_CONFIG_FIELDS),
             )
         load_collection_phase = eplb_config.get("load_collection_phase", "all")
-        if load_collection_phase != "all" and not vllm_config.parallel_config.enable_eplb:
+        # Disabled drafts inherit this target-only setting but never collect
+        # EPLB load. Keep target validation strict and preserve other checks.
+        if (
+            load_collection_phase != "all"
+            and not vllm_config.parallel_config.enable_eplb
+            and not is_draft_config_context()
+        ):
             raise ValueError("additional_config.eplb_config.load_collection_phase requires --enable-eplb.")
         if vllm_config.parallel_config.enable_eplb:
             upstream_eplb_config = vllm_config.parallel_config.eplb_config
@@ -1449,7 +1490,7 @@ def _setup_compile_backend(
                 "vllm::mla_forward",
                 "vllm::dsa_forward",
                 "vllm::minimax_m3_fused_sparse_forward",
-                "vllm::glm5next_kda_forward",
+                "vllm::glm5next_kda_forward_with_output",
             ]
         )
         additional_config["ascend_compilation_config"]["enable_npugraph_ex"] = False
@@ -1723,7 +1764,13 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
 
     config = get_current_vllm_config_or_none()
     spec = config.speculative_config if config is not None else None
-    if spec is None or not _is_supported_flash_attn_draft(spec, backends.model_tag):
+    if spec is None or spec.draft_model_config is None:
+        return False
+    if backends.model_tag == "dspark_head" and {"MiniMaxM31FlashA3DSparkModel", "DSparkMiniMaxDraftModel"}.intersection(
+        spec.draft_model_config.architectures or ()
+    ):
+        return _validate_minimax_dspark_flash_attn(config, selector)
+    if not _is_supported_flash_attn_draft(spec, backends.model_tag):
         return False
 
     return (
@@ -1738,6 +1785,100 @@ def _validate_flash_attn_backend(backend_key, selector) -> bool:
             or selector.use_batch_invariant
             or selector.use_per_head_quant_scales
         )
+    )
+
+
+def _validate_minimax_dspark_flash_attn(config, selector) -> bool:
+    """Keep the Flash checkpoint's eager-only guards separate from M3 drafts."""
+    from vllm.v1.attention.backend import AttentionType
+
+    spec = config.speculative_config
+    if spec.method != "dspark" or not spec.enforce_eager:
+        return False
+    if spec.target_model_config.hf_text_config.model_type != "minimax_m3_text":
+        return False
+    parallel = config.parallel_config
+    return (
+        parallel.pipeline_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+        and not getattr(spec, "enable_adaptive_verification", False)
+        and selector.attn_type == AttentionType.DECODER
+        and selector.dtype in (torch.float16, torch.bfloat16)
+        and selector.kv_cache_dtype in (None, "auto", "float16", "bfloat16")
+        and not (
+            getattr(selector, "use_pcp", False)
+            or selector.use_dcp
+            or selector.use_mm_prefix
+            or selector.use_per_head_quant_scales
+            or selector.use_batch_invariant
+            or getattr(selector, "use_rswa", False)
+            or getattr(selector, "use_adaptive_verification", False)
+        )
+    )
+
+
+def _validate_minimax_ecosystem_fa3(backend_key, selector) -> bool:
+    """Select the optional A2/A3 FA3 ABI only for compatible MiniMax attention."""
+    if backend_key != (False, False, False) or not get_current_hardware_profile().supports(
+        HardwareCapability.MINIMAX_ECOSYSTEM_FA3
+    ):
+        return False
+
+    # Model configuration imports platforms during initialization.
+    from vllm.config import get_current_vllm_config_or_none
+    from vllm.v1.attention.backend import AttentionType
+
+    config = get_current_vllm_config_or_none()
+    spec = config.speculative_config if config is not None else None
+    if spec is None or spec.draft_model_config is None:
+        return False
+    if config is None or config.model_config is None or not _uses_minimax_ecosystem_fa3(config):
+        return False
+    parallel = config.parallel_config
+    return (
+        selector.attn_type == AttentionType.DECODER
+        and selector.dtype in (torch.float16, torch.bfloat16)
+        and selector.kv_cache_dtype in (None, "auto", "float16", "bfloat16")
+        and not any(
+            getattr(selector, flag, False)
+            for flag in (
+                "has_sink",
+                "use_pcp",
+                "use_dcp",
+                "use_mm_prefix",
+                "use_per_head_quant_scales",
+                "use_batch_invariant",
+                "use_adaptive_verification",
+                "use_rswa",
+            )
+        )
+        and parallel.pipeline_parallel_size == 1
+        and parallel.prefill_context_parallel_size == 1
+        and parallel.decode_context_parallel_size == 1
+        and config.cache_config.cache_dtype in ("auto", "float16", "bfloat16")
+        and not getattr(config.quant_config, "enable_c8_quant", False)
+        and not getattr(spec, "enable_adaptive_verification", False)
+        and util.find_spec("flash_attn_npu_3") is not None
+    )
+
+
+def _uses_minimax_ecosystem_fa3(config) -> bool:
+    """Keep unrelated models and drafts on their configured attention backend."""
+    architectures = config.model_config.hf_config.architectures or ()
+    spec = config.speculative_config
+    target = getattr(spec, "target_model_config", None)
+    target_hf = getattr(target, "hf_config", None)
+    draft_architectures = {
+        "DSparkMiniMaxDraftModel",
+        "MiniMaxM31FlashA3DSparkModel",
+        "Qwen3DSparkModel",
+        "Qwen3OmniDSparkModel",
+    }
+    return (
+        getattr(spec, "method", None) in ("dspark",)
+        and bool(draft_architectures.intersection(architectures))
+        and bool(_MINIMAX_M3_ARCHITECTURES.intersection(getattr(target_hf, "architectures", None) or ()))
     )
 
 
@@ -1767,6 +1908,106 @@ def _validate_fa3_backend(key, _attn_selector_config):
         "In training-inference consistency scenario, FA3 will be enabled, which may cause performance degradation."
     )
     return True
+
+
+def _uses_dynamic_speculative_decoding(speculative_config) -> bool:
+    """True when the scheduler may pick a verify width narrower than k+1."""
+    if speculative_config is None:
+        return False
+    return bool(getattr(speculative_config, "uses_dynamic_speculative_decoding", lambda: False)())
+
+
+def _reset_b1_attn_backend_cache(ascend_config) -> None:
+    """Drop vLLM's memoized attention-backend selection for an opted-in run.
+
+    ``vllm.v1.attention.selector`` caches the selected backend class by
+    attention geometry, and the speculative mode is not part of that key. A
+    process that configures a static-MTP engine first and a dynamic-MTP engine
+    with the same geometry second would therefore reuse the cached B1 class and
+    bypass the dynamic-SD exclusion in ``_want_b1_paged_verify``. The cache only
+    memoizes a config-derived decision, so dropping it when an engine is
+    configured costs one re-selection and keeps the two modes apart.
+    """
+    from vllm.v1.attention import selector as attn_selector
+
+    if not ascend_config.b1_paged_verify_config.enabled:
+        return
+    cache_clear = getattr(getattr(attn_selector, "_cached_get_attn_backend", None), "cache_clear", None)
+    if cache_clear is not None:
+        cache_clear()
+
+
+def _want_b1_paged_verify(attn_selector_config) -> bool:
+    """Select the B1 paged-verify backend for the exact geometry it serves.
+
+    Model Runner V2 runs every other GQA layer through the shared Ascend
+    backend, but the Gemma4-style head_dim=512 MTP verify step cannot be
+    captured by its TND/PA paths. Keep this narrowly scoped: static MTP,
+    decoder self-attention, head_dim=512, no sliding window, no
+    MLA/sparse/compress/PCP/DCP/KV-connector/sinks, and not A5 (where the stock
+    PagedAttention capture works). Dynamic speculative decoding is excluded
+    because it captures verify widths below k+1. Otherwise keep the default
+    backend.
+    """
+    from vllm.config import get_current_vllm_config_or_none
+    from vllm.v1.attention.backend import AttentionType
+
+    from vllm_ascend.ascend_config import get_ascend_config
+    from vllm_ascend.device.utils import FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE
+    from vllm_ascend.utils import is_950
+
+    try:
+        ascend_config = get_ascend_config()
+    except RuntimeError:
+        # Backend selection can run without Ascend config init; the switch is
+        # opt-in, so treat that as disabled.
+        return False
+    if not ascend_config.b1_paged_verify_config.enabled:
+        return False
+    vllm_config = get_current_vllm_config_or_none()
+    if vllm_config is None or not bool(getattr(vllm_config, "use_v2_model_runner", False)):
+        return False
+    spec_cfg = vllm_config.speculative_config
+    if spec_cfg is None:
+        return False
+    # Dynamic speculative decoding captures uniform verify widths below the
+    # configured maximum (including one query when the schedule picks K=0).
+    # The B1 capture contract only serves the full k+1 width, so keep dynamic
+    # SD on the default backend until those narrower graphs are supported.
+    if _uses_dynamic_speculative_decoding(spec_cfg):
+        logger.warning_once(
+            "b1_paged_verify_config.enabled is ignored with dynamic speculative decoding "
+            "(num_speculative_tokens_per_batch_size): B1 capture only supports the uniform "
+            "k+1 verify width, so the default attention backend is used."
+        )
+        return False
+    if attn_selector_config.head_size != FIA_TND_LARGE_HEAD_FALLBACK_HEAD_SIZE:
+        return False
+    if attn_selector_config.has_sliding_window:
+        return False
+    if attn_selector_config.attn_type != AttentionType.DECODER:
+        return False
+    # use_mm_prefix is deliberately allowed: Gemma4 sets is_mm_prefix_lm on the
+    # whole model, but clears mm_prefix_range for every non-sliding layer each
+    # forward (plain causal masking), and the B1 op only ever captures uniform
+    # k+1 decode verify steps. Adaptive verification, in contrast, makes the
+    # decode graphs varlen, which the uniform k+1 capture contract cannot serve.
+    if (
+        attn_selector_config.use_mla
+        or attn_selector_config.use_sparse
+        or getattr(attn_selector_config, "use_compress", False)
+        or attn_selector_config.use_pcp
+        or attn_selector_config.use_dcp
+        or attn_selector_config.use_kv_connector
+        or attn_selector_config.has_sink
+        or attn_selector_config.use_non_causal
+        or attn_selector_config.use_per_head_quant_scales
+        or getattr(attn_selector_config, "use_adaptive_verification", False)
+        or getattr(attn_selector_config, "use_rswa", False)
+        or getattr(attn_selector_config, "use_hisparse", False)
+    ):
+        return False
+    return not is_950()
 
 
 def _get_reduced_cg_cap(vllm_config: VllmConfig) -> int | None:
@@ -1871,9 +2112,15 @@ def _validate_engram_config(vllm_config: VllmConfig) -> None:
         "Qwen4ExpForCausalLM",
         "Qwen4ExpForConditionalGeneration",
     ):
-        # Qwen4Exp PLE is managed by its model-specific implementation, not
-        # the DeepSeek V4.1 Engram runtime.
-        vllm_config.engram_config = None
+        # Qwen4Exp PLE is managed by its model-specific implementation and the
+        # upstream ngram_embedding, which reads engram_config directly. Keep the
+        # config flowing to upstream instead of clearing it; model/layer/device
+        # validation is already patched in patch_engram_config.py.
+        if engram_config is not None and engram_config.cpu_offload:
+            if engram_config.embedding_across_dp or engram_config.use_thp:
+                raise ValueError("Qwen PLE offload requires ETP=TP without THP")
+            if not vllm_config.use_v2_model_runner:
+                raise ValueError("Qwen PLE offload requires model runner v2")
         return
     if engram_config is None:
         if (
@@ -1963,6 +2210,18 @@ def _validate_model_pcp_dcp_config(
 def _validate_pcp_dcp_config(vllm_config: VllmConfig) -> None:
     """Validate GQA/MQA PCP+DCP sizes for the target model."""
     parallel_config = vllm_config.parallel_config
+    model_config = vllm_config.model_config
+    if (
+        parallel_config.decode_context_parallel_size > 1
+        and not getattr(model_config, "use_mla", False)
+        and not model_uses_sfa_sparse(model_config)
+    ):
+        logger.warning_once(
+            "Decode Context Parallelism (DCP) for GQA models is deprecated as of v0.32.0 "
+            "and has entered the sunset process. It will be removed in a future release. "
+            "GQA draft models can maintain native TP sharding under target DCP. "
+            "See RFC #21305 (https://github.com/vllm-project/vllm-ascend/issues/21305) for details."
+        )
     _validate_model_pcp_dcp_config(
         vllm_config.model_config,
         parallel_config.prefill_context_parallel_size,

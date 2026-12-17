@@ -264,7 +264,7 @@ Single-node deployment completes both Prefill and Decode within the same node, s
         --port 8000 \
         --tensor-parallel-size 2 \
         --max-num-seqs 32 \
-        --served_model_name qwen3 \
+        --served-model-name qwen3 \
         --dtype float16 \
         --quantization ascend \
         --max-model-len 16384 \
@@ -483,7 +483,7 @@ vllm bench serve \
     --served-model-name qwen3 \
     --port 8000 \
     --dataset-name random \
-    --random-input 200 \
+    --random-input-len 200 \
     --random-output-len 2048 \
     --num-prompts 200 \
     --request-rate 1 \
