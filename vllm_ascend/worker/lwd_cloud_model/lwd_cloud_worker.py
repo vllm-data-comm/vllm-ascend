@@ -279,6 +279,8 @@ class LwdCloudWorker(LwdWorkerBase):
         self._lwd_stager: LwdHostStager | None = None
         self._irecv_hint_mqs: dict[ConnectionId, Any] = {}
         self._irecv_done_mqs: dict[ConnectionId, Any] = {}
+        self._irecv_hint_handles: dict[ConnectionId, str] = {}
+        self._early_recv_retired_mqs: list[tuple[ConnectionId, tuple[Any, ...]]] = []
         self._lwd_early_recv_thread: threading.Thread | None = None
         self._lwd_early_recv_stop = threading.Event()
 
@@ -349,10 +351,15 @@ class LwdCloudWorker(LwdWorkerBase):
     def lwd_attach_runtime_connection_mqs(
         self, connection_id: ConnectionId, hint_handle_str: str | None = None
     ) -> Handle | None:
-        """Attach one dynamic connection's MQs on the early-recv endpoint."""
+        """Attach one dynamic connection's MQs on the early-recv endpoint.
+
+        Idempotent for the same hint generation. A different handle is
+        authoritative: retire the old MQ generation before attaching it."""
         if not getattr(self, "_lwd_is_early_recv_endpoint", False):
             return None
-        if connection_id in self._irecv_hint_mqs:
+        if connection_id in self._irecv_hint_mqs and (
+            hint_handle_str is None or self._irecv_hint_handles.get(connection_id) == hint_handle_str
+        ):
             done_mq = self._irecv_done_mqs.get(connection_id)
             if done_mq is not None:
                 return done_mq.export_handle()
@@ -367,11 +374,28 @@ class LwdCloudWorker(LwdWorkerBase):
         )
 
         if hint_handle_str is None:
-            return None
+            return None  # the engine didn't pass the handle (wiring bug)
+        if connection_id in self._irecv_hint_mqs or connection_id in self._irecv_done_mqs:
+            self._retire_connection_early_recv(connection_id)
         hint_mq = MessageQueue.create_from_handle(_decode_handle(hint_handle_str), 0)
         done_mq = create_report_mq()
         self._irecv_hint_mqs[connection_id] = hint_mq
         self._irecv_done_mqs[connection_id] = done_mq
+        self._irecv_hint_handles[connection_id] = hint_handle_str
+        if connection_id not in self._lwd_early_recv_connections:
+            self._lwd_early_recv_connections = (
+                *self._lwd_early_recv_connections,
+                connection_id,
+            )
+        thread = self._lwd_early_recv_thread
+        if thread is not None and not thread.is_alive():
+            self._lwd_early_recv_stop.clear()
+            self._lwd_early_recv_thread = threading.Thread(
+                target=self._lwd_early_recv_loop,
+                name="lwd-early-recv",
+                daemon=True,
+            )
+            self._lwd_early_recv_thread.start()
         return done_mq.export_handle()
 
     def lwd_build_runtime_connection(self, conn: Any) -> bool | None:
@@ -386,8 +410,10 @@ class LwdCloudWorker(LwdWorkerBase):
             if hasattr(self, "_lwd_up_src_ranks"):
                 self._lwd_up_src_ranks[connection_id] = get_tp_group().ranks[0]
 
-        if not (lwd_host_channels.lwd_host_has_io() or lwd_host_channels.lwd_host_has_listener(self._lwd_dp_idx)):
-            return None
+        if not getattr(self, "_lwd_is_early_recv_endpoint", False):
+            # Endpoint identity is fixed at initialization. The current IO
+            # registry may be empty after the last connection retires.
+            return None  # not the endpoint Worker; state already extended
         result = lwd_host_channels.lwd_add_runtime_connection(conn)
         if result is True and connection_id not in self._lwd_early_recv_connections:
             self._lwd_early_recv_connections = (
@@ -405,6 +431,39 @@ class LwdCloudWorker(LwdWorkerBase):
         from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
 
         return lwd_host_channels.lwd_wait_runtime_connection(connection_id, timeout_s)
+
+    def lwd_retire_runtime_connection(self, conn: Any) -> bool | None:
+        """Kill-first scale-in: the removal twin of
+        ``lwd_build_runtime_connection`` — drop the connection's state on
+        EVERY TP rank (the runner resolves requests through
+        ``_lwd_connections``/``_lwd_up_src_ranks`` on every rank), then
+        the endpoint Worker retires its UCX serve pair and the early-recv
+        half. The EngineCore calls this via ``collective_rpc`` like the
+        build; the same trichotomy returns: None ``not my job`` (another
+        DP rank / a non-endpoint Worker), True (the endpoint completed
+        retirement or confirmed there was no local IO), and exceptions for
+        actual failures. Confirming zero IO is idempotent success."""
+        from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
+
+        connection_id = conn.connection_id
+        if connection_id.dp_idx != self._lwd_dp_idx:
+            # Another DP rank's connection: only the connection's own DP
+            # engine may retire it (the same guard the build applies).
+            return None
+        if connection_id in self._lwd_connections:
+            self._lwd_connections = tuple(
+                candidate for candidate in self._lwd_connections if candidate != connection_id
+            )
+        if hasattr(self, "_lwd_up_src_ranks"):
+            self._lwd_up_src_ranks.pop(connection_id, None)
+        if hasattr(self, "_lwd_down_next_seqno"):
+            self._lwd_down_next_seqno.pop(connection_id, None)
+        if not getattr(self, "_lwd_is_early_recv_endpoint", False):
+            return None  # not the endpoint Worker; state already removed
+        self._retire_connection_early_recv(connection_id)
+        lwd_get_data_plane().remove_connection(connection_id)
+        lwd_host_channels.lwd_retire_cloud_connection(conn)
+        return True
 
     def lwd_remove_runtime_connection(
         self, connection_id: ConnectionId, timeout_s: float = _LWD_SHUTDOWN_TIMEOUT_S
@@ -435,6 +494,7 @@ class LwdCloudWorker(LwdWorkerBase):
                 mq = mqs.pop(connection_id, None)
                 if mq is not None:
                     mq.shutdown()
+            self._irecv_hint_handles.pop(connection_id, None)
         self._lwd_connections = tuple(item for item in self._lwd_connections if item != connection_id)
         self._lwd_early_recv_connections = tuple(
             item for item in self._lwd_early_recv_connections if item != connection_id
@@ -504,13 +564,26 @@ class LwdCloudWorker(LwdWorkerBase):
             for connection, hint_mq in hint_mqs.items():
                 if connection in self._early_recv_failed_connections:
                     continue
+                if self._irecv_hint_mqs.get(connection) is not hint_mq:
+                    continue  # detached while this snapshot was being built
                 try:
                     hint = hint_mq.dequeue(timeout=_LWD_EARLY_RECV_DEQUEUE_TIMEOUT_S)
-                    self.start_early_irecv(hint, connection_id=connection)
+                    if self._irecv_hint_mqs.get(connection) is not hint_mq:
+                        continue  # detached while dequeue was blocked
+                    self.start_early_irecv(
+                        hint,
+                        connection_id=connection,
+                        expected_hint_mq=hint_mq,
+                    )
                 except TimeoutError:
                     continue
                 except Exception as exc:
-                    self._lwd_route_early_recv_error(connection, self._early_recv_error_seqno(connection), exc)
+                    self._lwd_route_early_recv_error(
+                        connection,
+                        self._early_recv_error_seqno(connection),
+                        exc,
+                        expected_hint_mq=hint_mq,
+                    )
                     time.sleep(_LWD_EARLY_RECV_ERROR_SLEEP_S)
             try:
                 self._report_irecv_completions()
@@ -528,6 +601,7 @@ class LwdCloudWorker(LwdWorkerBase):
                         "[LWD][cloud-worker] early-recv completion report failed with no active connection: %r",
                         exc,
                     )
+            self._close_retired_connection_mqs()
             if (
                 hint_mqs
                 and all(connection in self._early_recv_failed_connections for connection in hint_mqs)
@@ -575,6 +649,48 @@ class LwdCloudWorker(LwdWorkerBase):
             "[LWD][pre-recv] early-recv ledger drop pending connection=%s (peer restarted)",
             connection,
         )
+
+    @staticmethod
+    def _shutdown_connection_mqs(mqs: tuple[Any, ...]) -> None:
+        for mq in mqs:
+            try:
+                mq.shutdown()
+            except Exception:
+                lwd_logger.exception("[LWD][pre-recv] retired MQ shutdown failed")
+
+    def _retire_connection_early_recv(self, connection: ConnectionId) -> None:
+        """Detach one connection generation and drain its staged receives."""
+        with self._early_recv_lock:
+            self._early_recv_drop_locked(connection)
+            self._early_recv_failed_connections.discard(connection)
+            self._lwd_early_recv_connections = tuple(
+                candidate for candidate in self._lwd_early_recv_connections if candidate != connection
+            )
+            self._irecv_hint_handles.pop(connection, None)
+            retired = tuple(
+                mq
+                for registry in (self._irecv_hint_mqs, self._irecv_done_mqs)
+                if (mq := registry.pop(connection, None)) is not None
+            )
+            if retired:
+                self._early_recv_retired_mqs.append((connection, retired))
+        thread = self._lwd_early_recv_thread
+        if retired and (thread is None or not thread.is_alive()):
+            remaining = [item for item in self._early_recv_retired_mqs if item[0] != connection]
+            retired_now = [mq for item in self._early_recv_retired_mqs if item[0] == connection for mq in item[1]]
+            self._early_recv_retired_mqs = remaining
+            self._shutdown_connection_mqs(tuple(retired_now))
+
+    def _close_retired_connection_mqs(self) -> None:
+        """Close detached MQs only after their D2H generation has drained."""
+        ready: list[Any] = []
+        with self._early_recv_lock:
+            for connection, mqs in tuple(self._early_recv_retired_mqs):
+                if connection in self._early_recv_dropping:
+                    continue
+                self._early_recv_retired_mqs.remove((connection, mqs))
+                ready.extend(mqs)
+        self._shutdown_connection_mqs(tuple(ready))
 
     def _early_recv_drain_retiring(self) -> None:
         """Release dropped receives only after their D2H events have drained.
@@ -632,16 +748,28 @@ class LwdCloudWorker(LwdWorkerBase):
                     self._early_recv_current_key = None
             lwd_logger.error("[LWD][pre-recv] early-recv retiring drain complete connection=%s", connection)
 
-    def _lwd_route_early_recv_error(self, connection: ConnectionId, seqno: int, exc: Exception) -> None:
+    def _lwd_route_early_recv_error(
+        self,
+        connection: ConnectionId,
+        seqno: int,
+        exc: Exception,
+        expected_hint_mq: Any | None = None,
+    ) -> None:
         """Link-class transport failures stay transient (the peer is coming
         back, no failed marking); application errors keep the permanent
         failure path."""
         if _link_error_cause(exc) is not None:
-            self._lwd_link_error_early_recv(connection, seqno, exc)
+            self._lwd_link_error_early_recv(connection, seqno, exc, expected_hint_mq=expected_hint_mq)
         else:
-            self._lwd_fail_early_recv_connection(connection, seqno, exc)
+            self._lwd_fail_early_recv_connection(connection, seqno, exc, expected_hint_mq=expected_hint_mq)
 
-    def _lwd_link_error_early_recv(self, connection: ConnectionId, seqno: int, exc: Exception) -> None:
+    def _lwd_link_error_early_recv(
+        self,
+        connection: ConnectionId,
+        seqno: int,
+        exc: Exception,
+        expected_hint_mq: Any | None = None,
+    ) -> None:
         """Transient: the transport link broke (peer restart or network
         outage). Drop the connection's ledger WITHOUT any failed marking —
         it is coming back — and report a link_error so the engine retires
@@ -653,8 +781,11 @@ class LwdCloudWorker(LwdWorkerBase):
             seqno,
             exc,
         )
-        self.drop_connection_early_recv(connection)
-        done_mq = self._irecv_done_mqs.get(connection)
+        with self._early_recv_lock:
+            if expected_hint_mq is not None and self._irecv_hint_mqs.get(connection) is not expected_hint_mq:
+                return
+            self._early_recv_drop_locked(connection)
+            done_mq = self._irecv_done_mqs.get(connection)
         if done_mq is None:
             return
         try:
@@ -662,10 +793,21 @@ class LwdCloudWorker(LwdWorkerBase):
         except Exception:
             lwd_logger.exception("[LWD][pre-recv] failed to report link error connection=%s", connection)
 
-    def _lwd_fail_early_recv_connection(self, connection: ConnectionId, seqno: int, exc: Exception) -> None:
+    def _lwd_fail_early_recv_connection(
+        self,
+        connection: ConnectionId,
+        seqno: int,
+        exc: Exception,
+        expected_hint_mq: Any | None = None,
+        expected_done_mq: Any | None = None,
+    ) -> None:
         """Permanently isolate one failed peer and safely drain its receives."""
         lwd_observability.request_snapshot(f"PRE_RECV_FAILURE connection={connection} seqno={seqno}")
         with self._early_recv_lock:
+            if expected_hint_mq is not None and self._irecv_hint_mqs.get(connection) is not expected_hint_mq:
+                return
+            if expected_done_mq is not None and self._irecv_done_mqs.get(connection) is not expected_done_mq:
+                return
             if connection in self._early_recv_failed_connections:
                 return
             self._early_recv_failed_connections.add(connection)
@@ -673,25 +815,26 @@ class LwdCloudWorker(LwdWorkerBase):
                 item for item in self._early_recv_report_pending if item[0] != connection
             ]
             self._early_recv_drop_locked(connection)
-        try:
-            lwd_get_data_plane().abort_connection(connection, exc)
-        except Exception:
-            lwd_logger.exception("[Lwd][pre-recv] failed to clean data plane connection=%s", connection)
+            try:
+                lwd_get_data_plane().abort_connection(connection, exc)
+            except Exception:
+                lwd_logger.exception("[Lwd][pre-recv] failed to clean data plane connection=%s", connection)
+            done_mq = self._irecv_done_mqs.get(connection)
+            if done_mq is not None:
+                self._early_recv_report_pending.append((connection, seqno, (connection, "error", seqno, repr(exc))))
         lwd_logger.exception("[Lwd][pre-recv] connection failed connection=%s seqno=%d", connection, seqno)
         # The error report rides the same pending/flush path as regular
         # reports: the nearest flush (the harvest path's tail flush, the
         # loop's next head flush from the hint path, or the exit flush
         # before the all-failed return) delivers it with a timeout=0 probe
         # and retries while the MQ is full.
-        if self._irecv_done_mqs.get(connection) is not None:
-            with self._early_recv_lock:
-                self._early_recv_report_pending.append((connection, seqno, (connection, "error", seqno, repr(exc))))
         self._early_recv_drain_retiring()
 
     def start_early_irecv(
         self,
         hint: dict[str, Any],
         connection_id: ConnectionId,
+        expected_hint_mq: Any | None = None,
     ) -> None:
         """Queue one validated UP hint and submit it when capacity allows."""
         from vllm_ascend.worker.lwd_cloud_model.lwd_pre_recv import hint_fields
@@ -710,6 +853,8 @@ class LwdCloudWorker(LwdWorkerBase):
             return
         key = (fields.connection, LwdChannelType.UP, fields.seqno)
         with self._early_recv_lock:
+            if expected_hint_mq is not None and self._irecv_hint_mqs.get(fields.connection) is not expected_hint_mq:
+                return  # a different MQ generation won before the pending lock
             if fields.connection in self._early_recv_failed_connections:
                 return
             dropping = fields.connection in self._early_recv_dropping
@@ -972,35 +1117,53 @@ class LwdCloudWorker(LwdWorkerBase):
         with self._early_recv_lock:
             pending = self._early_recv_report_pending
             self._early_recv_report_pending = []
+            targets = {connection: self._irecv_done_mqs.get(connection) for connection, _seqno, _payload in pending}
         remaining: list[tuple[ConnectionId, int, Any]] = []
         stalled: set[ConnectionId] = set()
         for connection, seqno, payload in pending:
             is_error_report = isinstance(payload, tuple) and len(payload) == 4 and payload[1] == "error"
-            if connection in self._early_recv_failed_connections and not is_error_report:
-                continue
-            if connection in stalled:
-                remaining.append((connection, seqno, payload))
-                continue
-            done_mq = self._irecv_done_mqs.get(connection)
-            if done_mq is None:
-                remaining.append((connection, seqno, payload))
-                continue
-            try:
-                # timeout=0 is a pure availability probe: acquire_write
-                # checks the slot once and raises immediately when the MQ is
-                # full (the spinloop extension, if ever enabled, would break
-                # this one-check contract with its 0.1s floor).
-                done_mq.enqueue(payload, timeout=0)
-            except TimeoutError:
-                # One full MQ stalls the rest of this connection's reports
-                # (FIFO), but not other connections'. Re-queue and try again
-                # after the comm thread has consumed more hints.
-                stalled.add(connection)
-                remaining.append((connection, seqno, payload))
-            except Exception as exc:
-                self._lwd_fail_early_recv_connection(connection, seqno, exc)
+            done_mq = targets[connection]
+            failure: Exception | None = None
+            with self._early_recv_lock:
+                if self._irecv_done_mqs.get(connection) is not done_mq:
+                    continue  # a different done generation owns this cid now
+                if connection in self._early_recv_dropping and not (
+                    is_error_report and connection in self._early_recv_failed_connections
+                ):
+                    continue  # retired reports must not enter a later generation
+                if connection in self._early_recv_failed_connections and not is_error_report:
+                    continue
+                if connection in stalled:
+                    remaining.append((connection, seqno, payload))
+                    continue
+                if done_mq is None:
+                    remaining.append((connection, seqno, payload))
+                    continue
+                try:
+                    # Keep the non-blocking enqueue inside the generation lock.
+                    done_mq.enqueue(payload, timeout=0)
+                except TimeoutError:
+                    stalled.add(connection)
+                    remaining.append((connection, seqno, payload))
+                except Exception as exc:
+                    failure = exc
+            if failure is not None:
+                self._lwd_fail_early_recv_connection(
+                    connection,
+                    seqno,
+                    failure,
+                    expected_done_mq=done_mq,
+                )
         with self._early_recv_lock:
-            self._early_recv_report_pending.extend(remaining)
+            for connection, seqno, payload in remaining:
+                if self._irecv_done_mqs.get(connection) is not targets[connection]:
+                    continue
+                is_error_report = isinstance(payload, tuple) and len(payload) == 4 and payload[1] == "error"
+                if connection in self._early_recv_dropping and not (
+                    is_error_report and connection in self._early_recv_failed_connections
+                ):
+                    continue
+                self._early_recv_report_pending.append((connection, seqno, payload))
 
     @torch.inference_mode()
     def sample_tokens(self, grammar_output: GrammarOutput) -> ModelRunnerOutput | AsyncModelRunnerOutput:

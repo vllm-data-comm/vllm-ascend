@@ -97,6 +97,9 @@ def load_worker_methods():
         "_early_recv_drop_locked",
         "drop_connection_early_recv",
         "_early_recv_drain_retiring",
+        "_retire_connection_early_recv",
+        "_close_retired_connection_mqs",
+        "_shutdown_connection_mqs",
         "_lwd_route_early_recv_error",
         "_lwd_link_error_early_recv",
         "_lwd_fail_early_recv_connection",
@@ -136,6 +139,11 @@ def load_worker_methods():
         "LwdUpPayloadLayout": up_payload.LwdUpPayloadLayout,
         "lwd_get_data_plane": lambda: None,
         "lwd_logger": fake_logger_module.lwd_logger,
+        "lwd_observability": NS(
+            enabled=False,
+            request_snapshot=lambda reason: None,
+            heartbeat=lambda *args, **kwargs: None,
+        ),
         "_LWD_EARLY_RECV_DEQUEUE_TIMEOUT_S": 0.0005,
         "_LWD_EARLY_RECV_ERROR_SLEEP_S": 0.01,
         "_LWD_EARLY_RECV_LOOP_SLEEP_S": 0.002,
@@ -199,6 +207,7 @@ class FakeDataPlane:
         self.error: RuntimeError | None = None
         self.errors: dict[object, RuntimeError] = {}
         self.aborted_connections: list[object] = []
+        self.reset_connections: list[object] = []
 
     def submit_recv(self, request: object) -> FakeFuture:
         error = self.errors.get(request.connection, self.error)
@@ -212,16 +221,27 @@ class FakeDataPlane:
     def abort_connection(self, connection: object, error: RuntimeError) -> None:
         self.aborted_connections.append(connection)
 
+    def reset_connection(self, connection: object) -> None:
+        self.reset_connections.append(connection)
+
 
 class FakeDoneMq:
     def __init__(self) -> None:
         self.items: list[object] = []
         self.on_enqueue = None
+        self.handle = "done-handle"
+        self.shutdown_calls = 0
 
     def enqueue(self, item: object, timeout: float | None = None) -> None:
         self.items.append(item)
         if self.on_enqueue is not None:
             self.on_enqueue()
+
+    def export_handle(self) -> str:
+        return self.handle
+
+    def shutdown(self) -> None:
+        self.shutdown_calls += 1
 
 
 class FakeBatchType(enum.Enum):
@@ -292,6 +312,8 @@ def worker(monkeypatch: pytest.MonkeyPatch):
     instance.device = "cpu"
     instance.rank = 0
     instance._lwd_dp_idx = 0
+    instance._lwd_is_early_recv_endpoint = True
+    instance._lwd_dynamic_membership = False
     instance._lwd_up_layout = up_payload.LwdUpPayloadLayout(hidden_size=4)
     instance._lwd_up_hidden_size = instance._lwd_up_layout.hidden_size
     instance._lwd_up_tail_sizes = instance._lwd_up_layout.tail_sizes_per_token
@@ -914,6 +936,173 @@ def test_runtime_attach_connection_mqs_uses_zero_arg_report_factory(worker, monk
     assert report_calls == [()]
 
 
+def test_runtime_attach_replaces_changed_hint_generation(worker, monkeypatch: pytest.MonkeyPatch) -> None:
+    worker._lwd_early_recv_connections = (OTHER_CONNECTION,)
+    old_hint = NS(shutdown=mock.Mock())
+    old_done = FakeDoneMq()
+    worker._irecv_hint_mqs = {OTHER_CONNECTION: old_hint}
+    worker._irecv_done_mqs = {OTHER_CONNECTION: old_done}
+    worker._irecv_hint_handles = {OTHER_CONNECTION: "old-hint"}
+    worker._early_recv_failed_connections = {OTHER_CONNECTION}
+    new_hint = object()
+    new_done = FakeDoneMq()
+    new_done.handle = "new-done"
+    monkeypatch.setattr(pre_recv, "create_report_mq", lambda: new_done)
+    monkeypatch.setattr(pre_recv, "_decode_handle", lambda raw: raw)
+    message_queue = NS(create_from_handle=lambda handle, rank: new_hint)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm.distributed.device_communicators.shm_broadcast",
+        NS(MessageQueue=message_queue),
+    )
+
+    handle = worker.lwd_attach_runtime_connection_mqs(OTHER_CONNECTION, "new-hint")
+    worker._early_recv_drain_retiring()
+    start_early_irecv(
+        worker,
+        make_hint(0, ["new"], [2], [0], [2], connection=OTHER_CONNECTION),
+        OTHER_CONNECTION,
+    )
+    worker._report_irecv_completions()
+
+    assert handle == "new-done"
+    assert worker._irecv_hint_mqs[OTHER_CONNECTION] is new_hint
+    assert worker._irecv_done_mqs[OTHER_CONNECTION] is new_done
+    assert worker._irecv_hint_handles[OTHER_CONNECTION] == "new-hint"
+    assert old_hint.shutdown.call_count == 1
+    assert old_done.shutdown_calls == 1
+    assert worker._early_recv_failed_connections == set()
+    assert new_done.items[-1] == (
+        (OTHER_CONNECTION, lwd_types.LwdChannelType.UP, 0),
+        [("new", 2)],
+    )
+    assert worker.lwd_attach_runtime_connection_mqs(OTHER_CONNECTION, "new-hint") == "new-done"
+
+
+def test_forget_irecv_connection_resets_only_its_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(pre_recv, "_hint_senders", {})
+    monkeypatch.setattr(pre_recv, "_watermarks", {})
+    pre_recv.register_hint_sender(lambda hint: None, OTHER_CONNECTION)
+    pre_recv.record_irecv_completions(
+        [
+            (OTHER_CONNECTION, lwd_types.LwdChannelType.UP, 9),
+            (DEFAULT_CONNECTION, lwd_types.LwdChannelType.UP, 4),
+        ]
+    )
+
+    pre_recv.forget_irecv_connection(OTHER_CONNECTION)
+    advanced = pre_recv.record_irecv_completions(
+        [
+            (OTHER_CONNECTION, lwd_types.LwdChannelType.UP, 0),
+            (DEFAULT_CONNECTION, lwd_types.LwdChannelType.UP, 5),
+        ]
+    )
+
+    assert advanced == [
+        (OTHER_CONNECTION, lwd_types.LwdChannelType.UP, 0),
+        (DEFAULT_CONNECTION, lwd_types.LwdChannelType.UP, 5),
+    ]
+    assert OTHER_CONNECTION not in pre_recv._hint_senders
+    with pytest.raises(RuntimeError, match="no registered sender"):
+        pre_recv.post_irecv_hint(make_hint(0, ["new"], [2], [0], [2], connection=OTHER_CONNECTION))
+
+
+def test_loop_drops_hint_detached_before_pending_lock(worker, monkeypatch: pytest.MonkeyPatch) -> None:
+    new_hint = object()
+
+    class DetachBeforePendingLock(dict):
+        def __init__(self) -> None:
+            super().__init__()
+            self.get_calls = 0
+
+        def get(self, key, default=None):
+            self.get_calls += 1
+            if self.get_calls == 3:
+                self[DEFAULT_CONNECTION] = new_hint
+            return super().get(key, default)
+
+    worker._irecv_hint_mqs = DetachBeforePendingLock()
+    old_hint = NS(dequeue=lambda timeout: make_hint(0, ["old"], [2], [0], [2]))
+    worker._irecv_hint_mqs[DEFAULT_CONNECTION] = old_hint
+    monkeypatch.setattr(
+        worker,
+        "_report_irecv_completions",
+        worker._lwd_early_recv_stop.set,
+    )
+
+    worker._lwd_early_recv_loop()
+
+    assert worker._data_plane.requests == []
+
+
+def test_loop_ignores_error_from_detached_hint_mq(worker, monkeypatch: pytest.MonkeyPatch) -> None:
+    def dequeue_and_detach(timeout: float) -> dict:
+        worker._irecv_hint_mqs[DEFAULT_CONNECTION] = object()
+        raise RuntimeError("old generation cancelled")
+
+    worker._irecv_hint_mqs = {DEFAULT_CONNECTION: NS(dequeue=dequeue_and_detach)}
+    monkeypatch.setattr(
+        worker,
+        "_report_irecv_completions",
+        worker._lwd_early_recv_stop.set,
+    )
+
+    worker._lwd_early_recv_loop()
+
+    assert worker._early_recv_failed_connections == set()
+    assert worker._data_plane.aborted_connections == []
+
+
+def test_flush_drops_report_when_done_generation_changes(worker) -> None:
+    old_done = FakeDoneMq()
+    new_done = FakeDoneMq()
+
+    class ReplaceOnSecondGet(dict):
+        def __init__(self) -> None:
+            super().__init__()
+            self.get_calls = 0
+
+        def get(self, key, default=None):
+            self.get_calls += 1
+            if self.get_calls == 2:
+                self[DEFAULT_CONNECTION] = new_done
+            return super().get(key, default)
+
+    worker._irecv_done_mqs = ReplaceOnSecondGet()
+    worker._irecv_done_mqs[DEFAULT_CONNECTION] = old_done
+    worker._early_recv_report_pending = [
+        (
+            DEFAULT_CONNECTION,
+            7,
+            ((DEFAULT_CONNECTION, lwd_types.LwdChannelType.UP, 7), [("old", 2)]),
+        )
+    ]
+
+    worker._lwd_flush_pending_reports()
+
+    assert old_done.items == []
+    assert new_done.items == []
+    assert worker._early_recv_report_pending == []
+
+
+def test_dead_thread_closes_every_retired_mq_generation(worker) -> None:
+    previous = FakeDoneMq()
+    current = FakeDoneMq()
+    hint = NS(shutdown=mock.Mock())
+    worker._early_recv_retired_mqs = [(DEFAULT_CONNECTION, (previous,))]
+    worker._irecv_hint_mqs = {DEFAULT_CONNECTION: hint}
+    worker._irecv_done_mqs = {DEFAULT_CONNECTION: current}
+
+    worker._retire_connection_early_recv(DEFAULT_CONNECTION)
+
+    assert previous.shutdown_calls == 1
+    assert current.shutdown_calls == 1
+    assert hint.shutdown.call_count == 1
+    assert worker._early_recv_retired_mqs == []
+
+
 def test_sidecar_reregistration_allows_reused_seqno_zero(worker, monkeypatch: pytest.MonkeyPatch) -> None:
     """An idle edge restart must clear the completed old stream before a new seqno 0."""
     start_early_irecv(worker, make_hint(0, ["old"], [2], [0], [2]))
@@ -939,6 +1128,7 @@ def test_sidecar_reregistration_allows_reused_seqno_zero(worker, monkeypatch: py
     worker._report_irecv_completions()
 
     assert resets == [DEFAULT_CONNECTION]
+    assert worker._data_plane.reset_connections == [DEFAULT_CONNECTION]
     assert len(worker._data_plane.requests) == 2
     assert worker._irecv_done_mqs[DEFAULT_CONNECTION].items[-1] == (
         (DEFAULT_CONNECTION, lwd_types.LwdChannelType.UP, 0),

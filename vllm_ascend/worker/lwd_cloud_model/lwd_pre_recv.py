@@ -227,7 +227,17 @@ def register_hint_sender(
 
     Losing a hint leaves its receive unposted and stalls the watermark.
     """
-    _hint_senders[connection_id] = sender
+    with _lock:
+        _hint_senders[connection_id] = sender
+
+
+def forget_irecv_connection(connection_id: ConnectionId) -> None:
+    """Retire one connection's hint route and completion generation."""
+    with _lock:
+        _hint_senders.pop(connection_id, None)
+        for key in tuple(_watermarks):
+            if key[0] == connection_id:
+                _watermarks.pop(key, None)
 
 
 def post_irecv_hint(hint: dict[str, Any]) -> None:
@@ -235,7 +245,8 @@ def post_irecv_hint(hint: dict[str, Any]) -> None:
     fields = hint_fields(hint)
     if fields is None:
         raise ValueError(f"[LWD] malformed early-recv hint: {hint!r}")
-    sender = _hint_senders.get(fields.connection)
+    with _lock:
+        sender = _hint_senders.get(fields.connection)
     if sender is None:
         # The engine registers every sender during startup, before accepting
         # edge messages. Never substitute another connection's sender: losing

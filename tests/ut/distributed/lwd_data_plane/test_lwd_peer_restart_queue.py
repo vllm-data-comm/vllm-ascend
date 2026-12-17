@@ -206,3 +206,32 @@ def test_force_teardown_reposts_same_skip() -> None:
     io.add_skipped(4)
     assert transport.discarded == [4, 4]
     assert transport.fail_reasons == ["peer restarted"]
+
+
+def test_remove_connection_allows_regrow_from_zero(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    created: list[_RecordingHostQueue] = []
+
+    class _TrackedQueue(_RecordingHostQueue):
+        def __init__(self, *args, **kwargs) -> None:
+            super().__init__(*args, **kwargs)
+            created.append(self)
+
+    monkeypatch.setattr(plane_module, "_queue_class", lambda: _TrackedQueue)
+    plane = plane_module.LwdDataPlane()
+
+    plane.submit_recv(_recv(0))
+    plane.remove_connection(CONNECTION)
+    plane.submit_recv(_recv(0))
+
+    assert len(created) == 2
+    assert [queue.executed for queue in created] == [[0], [0]]
+
+    plane.abort_connection(CONNECTION, RuntimeError("old failure"))
+    plane.remove_connection(CONNECTION)
+    plane.submit_recv(_recv(0))
+
+    assert len(created) == 3
+    assert created[-1].executed == [0]
+    assert CONNECTION not in plane._failed_connections
