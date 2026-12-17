@@ -9,6 +9,10 @@ Context Parallel (CP) serves long-context requests by splitting work or KV-cache
 
 For a general introduction to these two strategies, see the upstream [vLLM Context Parallel Deployment](https://docs.vllm.ai/en/latest/serving/context_parallel_deployment/) guide.
 
+!!! warning "Deprecation Notice for GQA Models"
+
+    Decode Context Parallelism (DCP) for **GQA models** is **deprecated** as of v0.32.0 and has entered the sunset process (will be removed in a future release). GQA models naturally shard KV heads across TP ranks, and in speculative decoding, GQA draft models maintain native TP sharding under target DCP. Maintaining dedicated GQA DCP metadata and communication paths is no longer justified. Note that DCP for **MLA and SFA models** remains fully supported and recommended. For more details, see [RFC #21305](https://github.com/vllm-project/vllm-ascend/issues/21305).
+
 ## Supported Scenarios
 
 ### Prefill Context Parallel { #prefill-context-parallel }
@@ -57,6 +61,10 @@ vllm serve <supported-model> \
 ```
 
 Unlike DCP, PCP adds extra ranks: `world_size_with_pcp = prefill_context_parallel_size * original_world_size`.
+
+With `--data-parallel-multi-port-external-lb`, each local data-parallel rank gets
+`TP × PP × PCP` devices. If you pass `--device-ids`, list the devices for all
+local ranks in the order you want them assigned.
 
 When PCP size is greater than 1, PCP stores embedding and LM Head weights as TP×PCP resident shards by default for every supported attention backend. Set `enable_pcp_embedding_lmhead_weight_sharding` to `false` to disable this behavior.
 

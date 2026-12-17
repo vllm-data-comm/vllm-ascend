@@ -1447,6 +1447,24 @@ class TestUpstreamConfigCompatibility(TestBase):
         "vllm_ascend.ascend_config.get_current_hardware_profile",
         return_value=get_hardware_profile(AscendDeviceType.A5),
     )
+    def test_a5_megamoe_qwen4exp_hidden_size_2560(self, _mock_profile):
+        text_config = SimpleNamespace(hidden_size=2560, moe_intermediate_size=640, num_experts_per_tok=10)
+        model_config = SimpleNamespace(
+            architectures=["Qwen4ExpForConditionalGeneration"],
+            hf_text_config=text_config,
+            get_num_experts=lambda: 512,
+        )
+        parallel_config = SimpleNamespace(world_size_across_dp=4, pipeline_parallel_size=1)
+        vllm_config = SimpleNamespace(model_config=model_config, parallel_config=parallel_config)
+
+        self.assertTrue(AscendConfig._is_megamoe_supported_by_config(vllm_config))
+        with patch.object(text_config, "hidden_size", 2688):
+            self.assertFalse(AscendConfig._is_megamoe_supported_by_config(vllm_config))
+
+    @patch(
+        "vllm_ascend.ascend_config.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType.A5),
+    )
     def test_a5_megamoe_minimax_config_and_existing_guards(self, _mock_profile):
         text_config = SimpleNamespace(hidden_size=6144, intermediate_size=3072, num_experts_per_tok=4)
         model_config = SimpleNamespace(
@@ -1501,11 +1519,18 @@ class TestUpstreamConfigCompatibility(TestBase):
                     self.assertTrue(AscendConfig._is_megamoe_supported_by_config(vc))
                 for field, value in (
                     ("routed_expert_hidden_size", 896),
-                    ("routed_expert_hidden_size", 1536),
                     ("num_experts_per_token", 33),
                 ):
                     with self.subTest(field=field), patch.object(text_config, field, value):
                         self.assertFalse(AscendConfig._is_megamoe_supported_by_config(vc))
+                # The unified check uses range + alignment, so 1536 (a multiple
+                # of 512 inside [1024, 8192]) is now accepted even though the
+                # legacy A5 whitelist rejected it.
+                with (
+                    self.subTest(field="routed_expert_hidden_size", value=1536),
+                    patch.object(text_config, "routed_expert_hidden_size", 1536),
+                ):
+                    self.assertTrue(AscendConfig._is_megamoe_supported_by_config(vc))
                 # Dense MLP dimensions must not substitute for missing K3
                 # routed-expert dimensions, even if the shape looks supported.
                 with (
@@ -1513,21 +1538,26 @@ class TestUpstreamConfigCompatibility(TestBase):
                     patch.object(text_config, "intermediate_size", 3072, create=True),
                 ):
                     self.assertFalse(AscendConfig._is_megamoe_supported_by_config(vc))
-                # K3's model constructor reads this spelling, not the aliases.
+                # The unified lookup chain prefers num_experts_per_tok when
+                # both spellings are present (K3 configs only carry
+                # num_experts_per_token, so the chain order is irrelevant for
+                # real checkpoints).
                 with (
                     patch.object(text_config, "num_experts_per_token", 33),
                     patch.object(text_config, "num_experts_per_tok", 4, create=True),
                 ):
-                    self.assertFalse(AscendConfig._is_megamoe_supported_by_config(vc))
+                    self.assertTrue(AscendConfig._is_megamoe_supported_by_config(vc))
 
     @patch(
         "vllm_ascend.ascend_config.get_current_hardware_profile",
         return_value=get_hardware_profile(AscendDeviceType.A5),
     )
     def test_a5_megamoe_other_models_keep_legacy_config_rules(self, _mock_profile):
+        # The unified check reads routed_expert_hidden_size unconditionally, so
+        # the fixture must not plant a K3-only field with a non-K3 value (real
+        # non-K3 configs do not carry that field at all).
         text_config = SimpleNamespace(
             hidden_size=4096,
-            routed_expert_hidden_size=896,
             moe_intermediate_size=1024,
             intermediate_size=1024,
             num_experts_per_tok=4,
@@ -1553,13 +1583,17 @@ class TestUpstreamConfigCompatibility(TestBase):
                 # K3-specific fields must not change the legacy decision.
                 self.assertTrue(AscendConfig._is_megamoe_supported_by_config(vc))
                 for field, value in (
-                    ("hidden_size", 3584),
                     ("moe_intermediate_size", 4608),
                     ("moe_intermediate_size", None),
                     ("num_experts_per_tok", 33),
                 ):
                     with self.subTest(field=field), patch.object(text_config, field, value):
                         self.assertFalse(AscendConfig._is_megamoe_supported_by_config(vc))
+                # hidden_size=3584 (a multiple of 512 inside [1024, 8192]) was
+                # rejected by the legacy A5 whitelist but passes the unified
+                # range + alignment rule.
+                with self.subTest(field="hidden_size", value=3584), patch.object(text_config, "hidden_size", 3584):
+                    self.assertTrue(AscendConfig._is_megamoe_supported_by_config(vc))
 
     def test_megamoe_model_config_constraints(self):
         supported = SimpleNamespace(
@@ -1568,16 +1602,20 @@ class TestUpstreamConfigCompatibility(TestBase):
                     hidden_size=4096,
                     moe_intermediate_size=1536,
                     moe_quantize="w8a8",
-                )
-            )
+                ),
+                get_num_experts=lambda: 128,
+            ),
+            parallel_config=SimpleNamespace(world_size_across_dp=8, pipeline_parallel_size=1),
         )
         unsupported = SimpleNamespace(
             model_config=SimpleNamespace(
                 hf_text_config=SimpleNamespace(
                     hidden_size=896,
                     moe_intermediate_size=1536,
-                )
-            )
+                ),
+                get_num_experts=lambda: 128,
+            ),
+            parallel_config=SimpleNamespace(world_size_across_dp=8, pipeline_parallel_size=1),
         )
 
         self.assertTrue(AscendConfig._is_megamoe_supported_by_config(supported))
@@ -1585,11 +1623,14 @@ class TestUpstreamConfigCompatibility(TestBase):
 
         minimax_m3 = SimpleNamespace(
             model_config=SimpleNamespace(
+                architectures=["MiniMaxM3SparseForCausalLM"],
                 hf_text_config=SimpleNamespace(
                     hidden_size=6144,
                     intermediate_size=3072,
-                )
-            )
+                ),
+                get_num_experts=lambda: 128,
+            ),
+            parallel_config=SimpleNamespace(world_size_across_dp=8, pipeline_parallel_size=1),
         )
         self.assertTrue(AscendConfig._is_megamoe_supported_by_config(minimax_m3))
 
@@ -1601,8 +1642,10 @@ class TestUpstreamConfigCompatibility(TestBase):
                     routed_expert_hidden_size=3584,
                     moe_intermediate_size=3072,
                     moe_quantize="w4a8",
-                )
-            )
+                ),
+                get_num_experts=lambda: 64,
+            ),
+            parallel_config=SimpleNamespace(world_size_across_dp=8, pipeline_parallel_size=1),
         )
 
         self.assertTrue(AscendConfig._is_megamoe_supported_by_config(kimi_k3))
@@ -1626,6 +1669,25 @@ class TestUpstreamConfigCompatibility(TestBase):
     @patch(
         "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
         return_value=get_hardware_profile(AscendDeviceType.A5),
+    )
+    def test_mc2_hierarchy_comm_accepts_a5(self, _mock_profile):
+        vllm_config = SimpleNamespace(model_config=SimpleNamespace(get_num_experts=lambda: 512))
+
+        for use_legacy_flag in (False, True):
+            with self.subTest(use_legacy_flag=use_legacy_flag):
+                config = AscendConfig(
+                    sparse_kv_offload_config=SimpleNamespace(enabled=False),
+                    mc2_comm_alg="" if use_legacy_flag else "hierarchy",
+                    enable_mc2_hierarchy_comm=use_legacy_flag,
+                    enable_fused_mc2=0,
+                )
+
+                config._validate_mc2_comm_alg(vllm_config)
+                self.assertEqual(config.get_mc2_comm_alg(), "hierarchy")
+
+    @patch(
+        "vllm_ascend.device.hardware_profile.get_current_hardware_profile",
+        return_value=get_hardware_profile(AscendDeviceType._310P),
     )
     def test_mc2_hierarchy_comm_rejects_unsupported_device(self, _mock_profile):
         config = AscendConfig(
@@ -1819,6 +1881,9 @@ class TestTopLevelSwitchTypeValidation(TestBase):
             hidden_size=6144,
             intermediate_size=3072,
         )
+        # MegaMoe requires an EP group >= 2 for its symmetric-memory dispatch
+        # layout; the default single-rank parallel config would roll back.
+        vc.parallel_config.world_size = 8
         vc.additional_config = {"enable_fused_mc2": 2}
 
         with patch("vllm_ascend.ascend_config.importlib.util.find_spec", side_effect=_fake_find_spec):
@@ -2237,6 +2302,24 @@ class TestKVPPConfig(TestBase):
 
 
 class TestEngramSharedMemoryDefaults(TestBase):
+    def test_qwen_ple_keeps_private_host_tables_with_dp(self):
+        for architecture in ("Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration", "Qwen4ExpMTP"):
+            with self.subTest(architecture=architecture):
+                config = VllmConfig(device_config=DeviceConfig(device="cpu"))
+                config.parallel_config.data_parallel_size = 4
+                config.model_config = MagicMock(
+                    architecture=architecture,
+                    architectures=[architecture],
+                    is_deepseek_mla=False,
+                    enforce_eager=False,
+                    is_moe=True,
+                )
+                config.engram_config = SimpleNamespace(dp_shared_memory=False)
+                ascend_config = AscendConfig(sparse_kv_offload_config=SparseKVOffloadConfig())
+                with patch.object(_VllmConfig, "use_v2_model_runner", new_callable=PropertyMock, return_value=True):
+                    ascend_config.derive_and_validate(config)
+                self.assertFalse(config.engram_config.dp_shared_memory)
+
     def test_shared_tables_are_derived_for_mrv2_dp_or_pcp(self):
         topologies = (
             (1, 1, False),

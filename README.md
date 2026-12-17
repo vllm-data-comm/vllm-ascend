@@ -21,6 +21,11 @@ vLLM Ascend Plugin
 - [2026/10] 正式创建了[v0.23.0多实例版本](https://github.com/vllm-data-comm/vllm-ascend/tree/release/v0.23.0_share-edge_T)，可以部署vLLM边云协同的多实例功能。
 - [2026/10] 正式创建了[v0.23.0基础版本](https://github.com/vllm-data-comm/vllm-ascend/tree/release/v0.23.0)，可以部署vLLM一边一云的边云协同基础功能。
 - [2026/09] 正式创建了[vllm-data-comm/vllm-ascend](https://github.com/vllm-data-comm/vllm-ascend)仓库，让vLLM边云协同可以无缝运行在Ascend NPU。
+- [2026/11] We released the new release candidate [v0.32.0rc1](https://github.com/vllm-project/vllm-ascend/issues/19867), aligned with upstream vLLM v0.32.0. See the [release feedback issue](https://github.com/vllm-project/vllm-ascend/issues/19888) for updates.
+- [2026/09] We released the new release candidate [v0.26.0rc1](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.26.0rc1)! Please follow the [official guide](https://docs.vllm.ai/projects/ascend/en/v0.26.0rc1/) to start using vLLM Ascend Plugin on Ascend.
+- [2026/08] We released the new official version [v0.23.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.23.0)! Please follow the [official guide](https://docs.vllm.ai/projects/ascend/en/v0.23.0/) to start using vLLM Ascend Plugin on Ascend.
+- [2026/05] We released the new official version [v0.18.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.18.0)! Please follow the [official guide](https://docs.vllm.ai/projects/ascend/en/v0.18.0/) to start using vLLM Ascend Plugin on Ascend.
+- [2026/02] We released the new official version [v0.13.0](https://github.com/vllm-project/vllm-ascend/releases/tag/v0.13.0)! Please follow the [official guide](https://docs.vllm.ai/projects/ascend/en/v0.13.0/) to start using vLLM Ascend Plugin on Ascend.
 
 <details>
 <summary>更多内容</summary>
@@ -80,6 +85,12 @@ vLLM 昇腾插件 (`vllm-ascend`) 是一个由社区维护的让vLLM在Ascend NP
 请参考[CONTRIBUTING](https://docs.vllm.ai/projects/ascend/en/latest/developer_guide/contribution/index.html)文档了解更多关于开发环境搭建、功能测试以及 PR 提交规范的信息。
 
 我们欢迎并重视任何形式的贡献与合作：
+| Version    | Release type | Doc                                  |
+|------------|--------------|--------------------------------------|
+| v0.32.0rc1 | Release candidate | See [QuickStart](https://docs.vllm.ai/projects/ascend/en/v0.32.0rc1/quick_start.html) and [Installation](https://docs.vllm.ai/projects/ascend/en/v0.32.0rc1/installation.html) for more details |
+| v0.30.0rc1 | Release candidate | See [QuickStart](https://docs.vllm.ai/projects/ascend/en/v0.30.0rc1/quick_start.html) and [Installation](https://docs.vllm.ai/projects/ascend/en/v0.30.0rc1/installation.html) for more details |
+| v0.26.0rc1 | Release candidate | See [QuickStart](https://docs.vllm.ai/projects/ascend/en/v0.26.0rc1/quick_start.html) and [Installation](https://docs.vllm.ai/projects/ascend/en/v0.26.0rc1/installation.html) for more details |
+| v0.23.0 | Latest stable version | See [QuickStart](https://docs.vllm.ai/projects/ascend/en/v0.23.0/quick_start.html) and [Installation](https://docs.vllm.ai/projects/ascend/en/v0.23.0/installation.html) for more details |
 
 - 请通过[Issue](https://github.com/vllm-project/vllm-ascend/issues)来告知我们您遇到的任何Bug。
 - 请通过[用户论坛](https://discuss.vllm.ai/c/hardware-support/vllm-ascend-support)来交流使用问题和寻求帮助。
