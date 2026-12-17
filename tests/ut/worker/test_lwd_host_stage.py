@@ -283,6 +283,28 @@ def test_slot_busy_and_abandon() -> None:
         stager.allocate(stage_key(3), 17)
 
 
+def test_fixed_external_slot_reuses_registered_window_without_device_allocation() -> None:
+    stager = make_stager(slots=1, max_numel=16)
+    external = FakeBuffer(16, start=4096)
+    stager._device_factory = lambda numel: pytest.fail("allocated a second device buffer")
+
+    view, slot = stager.allocate(stage_key(1), 8, buffer=external, slot=0)
+
+    assert (view.start, view.numel(), slot) == (4096, 8, 0)
+    assert stager._slot_buffers[0] is external
+    stager.plan_recv_segments(
+        seqno=stage_key(1),
+        numel=8,
+        hidden_size=HIDDEN,
+        req_ids=["r0"],
+        num_tokens_per_req=[2],
+        prompt_lens=[2],
+    )
+    stager.publish_received(stage_key(1))
+    with pytest.raises(LwdHostStageGeometryError, match="fixed slot"):
+        stager.allocate(stage_key(2), 8, buffer=external, slot=1)
+
+
 def test_abort_is_idempotent_and_release_is_at_request_end() -> None:
     stager = make_stager()
     plan_chunk(stager, 1, rows=2, prompt_rows=6)

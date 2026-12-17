@@ -118,6 +118,17 @@ class LwdWorkerBase(NPUWorker):
 
         if lwd_data_plane_is_host():
             lwd_set_peer_restart_handler(self._reset_lwd_peer)
+        from vllm.distributed.lwd.host.lwd_host_channels import lwd_data_plane_comm
+
+        if lwd_data_plane_comm() == "hixl":
+            from vllm.distributed.parallel_state import get_tensor_model_parallel_rank
+
+            from vllm_ascend.distributed.lwd_data_plane.hixl.lwd_hixl_runtime import (
+                lwd_init_hixl_runtime,
+            )
+
+            if self.vllm_config.lwd_config.role == "cloud" or get_tensor_model_parallel_rank() == 0:
+                lwd_init_hixl_runtime()
         lwd_init_channels()
 
     def _reset_lwd_peer(

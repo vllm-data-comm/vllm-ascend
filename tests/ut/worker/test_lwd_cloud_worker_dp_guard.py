@@ -57,6 +57,7 @@ def _extract_worker() -> tuple[type, dict]:
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "LwdCloudWorker")
     method_names = {
         "lwd_build_runtime_connection",
+        "lwd_hixl_endpoint_material",
         "lwd_attach_runtime_connection_mqs",
         "lwd_remove_runtime_connection",
         "lwd_reset_peer_connection",
@@ -301,6 +302,79 @@ def test_runtime_removal_closes_ucx_before_draining_and_closing_mqs(
     assert events == ["close", "abort"]
     assert worker._lwd_connections == ()
     assert worker._lwd_early_recv_connections == ()
+
+
+def test_hixl_removal_fences_link_before_aborting_and_draining(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events = []
+    runtime = SimpleNamespace(
+        quiesce=lambda connection: events.append("quiesce") or True,
+        remove=lambda connection: events.append("remove") or True,
+    )
+    module = types.ModuleType("vllm_ascend.distributed.lwd_data_plane.hixl.lwd_hixl_runtime")
+    module.lwd_get_hixl_runtime = lambda: runtime
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    channels = _HostChannels(has_io=True, has_listener=True)
+    channels.lwd_remove_runtime_connection = lambda connection: events.append("close") or True
+    _install_channels(monkeypatch, channels)
+    worker = _worker(dp_idx=0)
+    worker._lwd_is_hixl = True
+    worker._lwd_is_early_recv_endpoint = True
+    worker._lwd_connections = (OWN_DP,)
+    worker._lwd_early_recv_connections = (OWN_DP,)
+    worker._init_lwd_early_recv_state()
+    worker.drop_connection_early_recv = lambda connection: None
+    worker._irecv_hint_mqs = {}
+    worker._irecv_done_mqs = {}
+    worker._lwd_up_src_ranks = {OWN_DP: 0}
+    worker._lwd_down_next_seqno = {}
+    monkeypatch.setitem(
+        _NAMESPACE,
+        "lwd_get_data_plane",
+        lambda: SimpleNamespace(abort_connection=lambda connection, error: events.append("abort")),
+    )
+
+    assert worker.lwd_remove_runtime_connection(OWN_DP) is True
+    assert events == ["quiesce", "close", "abort", "remove"]
+
+
+def test_hixl_endpoint_material_is_exposed_as_worker_rpc() -> None:
+    module = types.ModuleType("vllm_ascend.distributed.lwd_data_plane.hixl.lwd_hixl_runtime")
+    module.lwd_hixl_endpoint_material = lambda: ["arena-md"]
+    sys.modules[module.__name__] = module
+
+    assert WorkerSmoke().lwd_hixl_endpoint_material() == ["arena-md"]
+
+
+def test_hixl_build_uses_selected_tp_rank_and_returns_lease_transport() -> None:
+    runtime = SimpleNamespace(
+        tp_rank=1,
+        build=lambda conn, session, allocation: "lease-transport",
+    )
+    module = types.ModuleType("vllm_ascend.distributed.lwd_data_plane.hixl.lwd_hixl_runtime")
+    module.lwd_get_hixl_runtime = lambda: runtime
+    sys.modules[module.__name__] = module
+    worker = _worker(dp_idx=0)
+    worker._lwd_up_src_ranks = {}
+    worker._lwd_early_recv_connections = ()
+    worker.vllm_config = SimpleNamespace(
+        lwd_config=SimpleNamespace(
+            topology=SimpleNamespace(is_hixl_comm=True),
+            instance=SimpleNamespace(dp=[SimpleNamespace(data_port=18000)]),
+        )
+    )
+    _NAMESPACE["get_tp_group"] = lambda: SimpleNamespace(ranks=[8, 9])
+    conn = SimpleNamespace(
+        connection_id=OWN_DP,
+        cloud=SimpleNamespace(data_port=18001),
+    )
+
+    result = worker.lwd_build_runtime_connection(conn, "session-a", "allocation")
+
+    assert result == "lease-transport"
+    assert worker._lwd_early_recv_connections == (OWN_DP,)
+    assert worker._lwd_up_src_ranks[OWN_DP] == 9
 
 
 def test_prepare_reset_clears_early_recv_and_data_plane_failure_state(

@@ -26,6 +26,8 @@ from vllm_ascend.worker.lwd_edge_model.lwd_edge_model_runner import (
 )
 
 if TYPE_CHECKING:
+    from typing import Any
+
     from vllm.config.lwd import LwdConnectionId, LwdDPConnection
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.worker.worker_base import CompilationTimes
@@ -62,13 +64,37 @@ class LwdEdgeWorker(LwdWorkerBase):
             self.rank,
         )
 
-    def lwd_build_runtime_connection(self, conn: LwdDPConnection) -> bool | None:
-        """Build one discovered cloud connection on the Host endpoint rank."""
+    def lwd_hixl_endpoint_material(self) -> list[str]:
+        if get_tensor_model_parallel_rank() != 0:
+            return []
+        from vllm_ascend.distributed.lwd_data_plane.hixl.lwd_hixl_runtime import (
+            lwd_hixl_endpoint_material,
+        )
+
+        return lwd_hixl_endpoint_material()
+
+    def lwd_build_runtime_connection(
+        self,
+        conn: LwdDPConnection,
+        remote_arena: Any = None,
+        session: str | None = None,
+    ) -> Any:
+        """Build one discovered cloud connection on the edge TP0 endpoint."""
         if get_tensor_model_parallel_rank() != 0:
             return None
-        from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
+        if session is not None or remote_arena is not None:
+            if session is None or remote_arena is None:
+                raise ValueError("[LWD] HIXL build requires a session and remote arena")
+            self._lwd_is_hixl = True
+            from vllm_ascend.distributed.lwd_data_plane.hixl.lwd_hixl_runtime import (
+                lwd_get_hixl_runtime,
+            )
 
-        result = lwd_host_channels.lwd_add_runtime_connection(conn)
+            result = lwd_get_hixl_runtime().build(conn, session, remote_arena)
+        else:
+            from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
+
+            result = lwd_host_channels.lwd_add_runtime_connection(conn)
         if result is True:
             self.comm_service.reset_connection(conn.connection_id)
         return result
@@ -77,17 +103,30 @@ class LwdEdgeWorker(LwdWorkerBase):
         """Wait for both UCX directions; non-endpoint ranks have no IO to wait on."""
         if get_tensor_model_parallel_rank() != 0:
             return None
+        if getattr(self, "_lwd_is_hixl", False):
+            from vllm_ascend.distributed.lwd_data_plane.hixl.lwd_hixl_runtime import (
+                lwd_get_hixl_runtime,
+            )
+
+            return lwd_get_hixl_runtime().wait(connection_id, timeout_s)
         from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
 
         return lwd_host_channels.lwd_wait_runtime_connection(connection_id, timeout_s)
 
     def lwd_remove_runtime_connection(self, connection_id: LwdConnectionId) -> bool | None:
         """Remove a quiesced connection; callers stop routing and abort it first."""
-        from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
+        if getattr(self, "_lwd_is_hixl", False):
+            from vllm_ascend.distributed.lwd_data_plane.hixl.lwd_hixl_runtime import (
+                lwd_get_hixl_runtime,
+            )
 
-        if not lwd_host_channels.lwd_host_has_io():
-            return None
-        removed = lwd_host_channels.lwd_remove_runtime_connection(connection_id)
+            removed = lwd_get_hixl_runtime().remove(connection_id)
+        else:
+            from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
+
+            if not lwd_host_channels.lwd_host_has_io():
+                return None
+            removed = lwd_host_channels.lwd_remove_runtime_connection(connection_id)
         self.comm_service.abort_connection(connection_id, RuntimeError("[LWD] dynamic connection was replaced"))
         return removed
 
@@ -115,6 +154,12 @@ class LwdEdgeWorker(LwdWorkerBase):
         return CompilationTimes(language_model=0.0, encoder=0.0)
 
     def execute_model(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput:
+        if getattr(self, "_lwd_is_hixl", False):
+            from vllm_ascend.distributed.lwd_data_plane.hixl.lwd_hixl_runtime import (
+                lwd_get_hixl_runtime,
+            )
+
+            lwd_get_hixl_runtime().poll()
         self.comm_service.poll_completions()
         lwd_batch = scheduler_output.lwd_batch
         # Per-request edge state lifecycle: when a request finishes (abort

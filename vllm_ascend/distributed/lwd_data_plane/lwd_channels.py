@@ -80,6 +80,9 @@ def lwd_init_channels() -> None:
         lwd_init_host_channels()
         _LWD_CHANNELS_INITIALIZED = True
         return
+    if lwd_data_plane_comm() == "hixl":
+        _LWD_CHANNELS_INITIALIZED = True
+        return
     spec = LwdParallelGroupsSpec.from_topology(lwd_config.topology)
     backend = dist.get_backend(get_world_group().device_group)
     my_rank = dist.get_rank()
@@ -314,6 +317,14 @@ def lwd_destroy_channels() -> None:
         )
 
         lwd_destroy_host_channels()
+        _LWD_CHANNELS_INITIALIZED = False
+        return
+    if _LWD_CHANNELS_INITIALIZED and lwd_data_plane_comm() == "hixl":
+        from vllm_ascend.distributed.lwd_data_plane.hixl.lwd_hixl_runtime import (
+            lwd_close_hixl_runtime,
+        )
+
+        lwd_close_hixl_runtime()
         _LWD_CHANNELS_INITIALIZED = False
         return
     for (connection, channel), (group, _) in list(_LWD_CHANNEL_GROUPS.items()):
