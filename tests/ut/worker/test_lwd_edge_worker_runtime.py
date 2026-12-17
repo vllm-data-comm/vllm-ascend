@@ -226,3 +226,24 @@ def test_host_compat_forwards_current_and_future_symbols(
         "lwd_wait_runtime_connection",
         "lwd_future_host_api",
     } <= set(module.__all__)
+
+
+def test_hixl_runtime_connection_uses_remote_arena_and_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    runtime = SimpleNamespace(
+        build=lambda conn, session, remote: True,
+        wait=lambda connection, timeout: True,
+        remove=lambda connection: True,
+    )
+    module = types.ModuleType("vllm_ascend.distributed.lwd_data_plane.hixl.lwd_hixl_runtime")
+    module.lwd_get_hixl_runtime = lambda: runtime
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    worker = _extract_worker(tp_rank=0)()
+    worker.comm_service = SimpleNamespace(
+        reset_connection=lambda connection: None,
+        abort_connection=lambda connection, error: None,
+    )
+    conn = SimpleNamespace(connection_id=_ConnectionId("edge-a", "cloud-a", 0))
+
+    assert worker.lwd_build_runtime_connection(conn, "remote-arena", "session-a") is True
+    assert worker.lwd_wait_runtime_connection(conn.connection_id, 0.0) is True
+    assert worker.lwd_remove_runtime_connection(conn.connection_id) is True

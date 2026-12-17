@@ -116,6 +116,7 @@ class LwdCloudWorker(LwdWorkerBase):
         lwd_config = self.vllm_config.lwd_config
         assert lwd_config is not None
         self._lwd_dynamic_membership = lwd_config.topology.dynamic_membership
+        self._lwd_is_hixl = lwd_config.topology.is_hixl_comm
         self._lwd_dp_idx = self.vllm_config.parallel_config.data_parallel_index
         self._lwd_connections = tuple(
             connection.connection_id
@@ -139,6 +140,8 @@ class LwdCloudWorker(LwdWorkerBase):
             # Host links terminate at TP rank 0 of this instance world.
             tp0_rank = global_rank - get_tensor_model_parallel_rank()
             self._lwd_up_src_ranks = {connection: tp0_rank for connection in self._lwd_connections}
+        elif self._lwd_is_hixl:
+            self._lwd_up_src_ranks = {}
         else:
             from vllm.distributed.lwd import LwdParallelGroupsSpec
 
@@ -156,8 +159,7 @@ class LwdCloudWorker(LwdWorkerBase):
         )
         self._lwd_is_early_recv_endpoint = bool(self._lwd_early_recv_connections) or (
             lwd_config.topology.dynamic_membership
-            and lwd_config.topology.is_host_comm
-            and get_tensor_model_parallel_rank() == 0
+            and ((lwd_config.topology.is_host_comm and get_tensor_model_parallel_rank() == 0) or self._lwd_is_hixl)
         )
         self._lwd_up_hidden_size = self._lwd_up_layout.hidden_size
         if self._lwd_is_early_recv_endpoint:
@@ -374,22 +376,42 @@ class LwdCloudWorker(LwdWorkerBase):
         self._irecv_done_mqs[connection_id] = done_mq
         return done_mq.export_handle()
 
-    def lwd_build_runtime_connection(self, conn: Any) -> bool | None:
-        """Build one connection's UCX pair and extend every local TP rank."""
-        from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
+    def lwd_hixl_endpoint_material(self) -> list[str]:
+        from vllm_ascend.distributed.lwd_data_plane.hixl.lwd_hixl_runtime import (
+            lwd_hixl_endpoint_material,
+        )
 
+        return lwd_hixl_endpoint_material()
+
+    def lwd_build_runtime_connection(self, conn: Any, session: str | None = None, allocation: Any = None) -> Any:
+        """Build one dynamic connection on its selected data-plane rank."""
         connection_id = conn.connection_id
         if connection_id.dp_idx != self._lwd_dp_idx:
             return None
         if connection_id not in self._lwd_connections:
             self._lwd_connections = (*self._lwd_connections, connection_id)
+        if session is not None or allocation is not None:
+            if session is None or allocation is None:
+                raise ValueError("[LWD] HIXL build requires a session and arena lease")
+            local_dp = self.vllm_config.lwd_config.instance.dp[self._lwd_dp_idx]
+            tp_rank = conn.cloud.data_port - local_dp.data_port
+            if not 0 <= tp_rank < len(get_tp_group().ranks):
+                raise ValueError("[LWD] HIXL selected data port is outside the TP group")
+            self._lwd_up_src_ranks[connection_id] = get_tp_group().ranks[tp_rank]
+            from vllm_ascend.distributed.lwd_data_plane.hixl.lwd_hixl_runtime import (
+                lwd_get_hixl_runtime,
+            )
+
+            result = lwd_get_hixl_runtime().build(conn, session, allocation)
+        else:
             if hasattr(self, "_lwd_up_src_ranks"):
                 self._lwd_up_src_ranks[connection_id] = get_tp_group().ranks[0]
+            from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
 
-        if not (lwd_host_channels.lwd_host_has_io() or lwd_host_channels.lwd_host_has_listener(self._lwd_dp_idx)):
-            return None
-        result = lwd_host_channels.lwd_add_runtime_connection(conn)
-        if result is True and connection_id not in self._lwd_early_recv_connections:
+            if not (lwd_host_channels.lwd_host_has_io() or lwd_host_channels.lwd_host_has_listener(self._lwd_dp_idx)):
+                return None
+            result = lwd_host_channels.lwd_add_runtime_connection(conn)
+        if result is not None and result is not False and connection_id not in self._lwd_early_recv_connections:
             self._lwd_early_recv_connections = (
                 *self._lwd_early_recv_connections,
                 connection_id,
@@ -402,6 +424,14 @@ class LwdCloudWorker(LwdWorkerBase):
             return None
         if not getattr(self, "_lwd_is_early_recv_endpoint", False):
             return None
+        if getattr(self, "_lwd_is_hixl", False):
+            from vllm_ascend.distributed.lwd_data_plane.hixl.lwd_hixl_runtime import (
+                lwd_get_hixl_runtime,
+            )
+
+            if connection_id not in self._lwd_early_recv_connections:
+                return None
+            return lwd_get_hixl_runtime().wait(connection_id, timeout_s)
         from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
 
         return lwd_host_channels.lwd_wait_runtime_connection(connection_id, timeout_s)
@@ -413,6 +443,12 @@ class LwdCloudWorker(LwdWorkerBase):
         if connection_id.dp_idx != self._lwd_dp_idx:
             return None
         if getattr(self, "_lwd_is_early_recv_endpoint", False):
+            if getattr(self, "_lwd_is_hixl", False):
+                from vllm_ascend.distributed.lwd_data_plane.hixl.lwd_hixl_runtime import (
+                    lwd_get_hixl_runtime,
+                )
+
+                lwd_get_hixl_runtime().quiesce(connection_id)
             self.drop_connection_early_recv(connection_id)
             from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
 
@@ -441,6 +477,12 @@ class LwdCloudWorker(LwdWorkerBase):
         )
         self._lwd_up_src_ranks.pop(connection_id, None)
         self._lwd_down_next_seqno.pop(connection_id, None)
+        if getattr(self, "_lwd_is_hixl", False):
+            from vllm_ascend.distributed.lwd_data_plane.hixl.lwd_hixl_runtime import (
+                lwd_get_hixl_runtime,
+            )
+
+            return lwd_get_hixl_runtime().remove(connection_id)
         return True if getattr(self, "_lwd_is_early_recv_endpoint", False) else None
 
     def lwd_reset_peer_connection(self, connection_id: ConnectionId) -> bool | None:
@@ -456,9 +498,10 @@ class LwdCloudWorker(LwdWorkerBase):
             self._early_recv_drop_locked(connection_id)
             self._early_recv_failed_connections.discard(connection_id)
         lwd_get_data_plane().reset_connection(connection_id)
-        from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
+        if not getattr(self, "_lwd_is_hixl", False):
+            from vllm_ascend.distributed.lwd_data_plane.host import lwd_host_channels
 
-        lwd_host_channels.lwd_reset_peer_connection(connection_id)
+            lwd_host_channels.lwd_reset_peer_connection(connection_id)
         lwd_logger.info(
             "[LWD][pre-recv] peer session reset connection=%s",
             connection_id,
@@ -486,6 +529,20 @@ class LwdCloudWorker(LwdWorkerBase):
             "attached" if any(mq is not None for mq in self._irecv_hint_mqs.values()) else "none",
         )
         while not self._lwd_early_recv_stop.is_set():
+            if getattr(self, "_lwd_is_hixl", False):
+                from vllm_ascend.distributed.lwd_data_plane.hixl.lwd_hixl_runtime import (
+                    LwdHixlPeerError,
+                    lwd_get_hixl_runtime,
+                )
+
+                try:
+                    lwd_get_hixl_runtime().poll()
+                except LwdHixlPeerError as exc:
+                    self._lwd_route_early_recv_error(
+                        exc.connection,
+                        self._early_recv_error_seqno(exc.connection),
+                        exc,
+                    )
             if lwd_observability.enabled:
                 lwd_observability.heartbeat(
                     "pre_recv",
@@ -732,7 +789,26 @@ class LwdCloudWorker(LwdWorkerBase):
         assert stager is not None
         numel = self._lwd_up_layout.numel(fields.num_tokens)
         stage_key = (fields.connection, fields.seqno)
-        recv_buffer, slot = stager.allocate(stage_key, numel)
+        if getattr(self, "_lwd_is_hixl", False):
+            from vllm_ascend.distributed.lwd_data_plane.hixl.lwd_hixl_runtime import (
+                lwd_get_hixl_runtime,
+            )
+
+            peer = lwd_get_hixl_runtime().peer(fields.connection)
+            payload = peer.arena.payload(
+                "UP",
+                fields.seqno % 2,
+                num_elements=numel,
+                aux_num_elements=fields.aux_rows * 3,
+            )
+            recv_buffer, slot = stager.allocate(
+                stage_key,
+                numel,
+                buffer=payload.tensor,
+                slot=fields.seqno % 2,
+            )
+        else:
+            recv_buffer, slot = stager.allocate(stage_key, numel)
         segments = stager.plan_recv_segments(
             seqno=stage_key,
             numel=numel,

@@ -350,20 +350,35 @@ class LwdHostStager:
                 self._refill_done = [item for item in self._refill_done if item[0] != connection]
         return done
 
-    def allocate(self, seqno: LwdStageKey, numel: int) -> tuple[LwdBuffer, int]:
-        """Bind a free device slot to one receive sequence number."""
+    def allocate(
+        self,
+        seqno: LwdStageKey,
+        numel: int,
+        *,
+        buffer: LwdBuffer | None = None,
+        slot: int | None = None,
+    ) -> tuple[LwdBuffer, int]:
+        """Bind a free or explicitly selected device slot to one receive."""
         with self._lock:
             if numel < 0 or (self.max_numel and numel > self.max_numel):
                 raise LwdHostStageGeometryError(f"seqno={seqno}: numel {numel} outside slot capacity {self.max_numel}")
             if seqno in self._seqno_slot:
                 raise LwdHostStageGeometryError(f"seqno={seqno}: receive slot is already allocated")
-            free_slots = [slot for slot, owner in self._slot_owner.items() if owner == -1]
+            if slot is not None and slot not in self._slot_owner:
+                raise LwdHostStageGeometryError(f"seqno={seqno}: invalid fixed slot {slot}")
+            free_slots = [index for index, owner in self._slot_owner.items() if owner == -1]
             if not free_slots:
                 raise LwdHostStageSlotBusy(
                     f"seqno={seqno}: all {self.slots} device slot(s) busy "
                     f"(held by seqno={sorted(self._seqno_slot, key=_stage_sort_key)})"
                 )
-            slot = free_slots[0]
+            if slot is not None and slot not in free_slots:
+                raise LwdHostStageSlotBusy(f"seqno={seqno}: fixed slot {slot} is busy")
+            slot = free_slots[0] if slot is None else slot
+            if buffer is not None:
+                if buffer.numel() < numel:
+                    raise LwdHostStageGeometryError(f"seqno={seqno}: fixed buffer numel {buffer.numel()} < {numel}")
+                self._slot_buffers[slot] = buffer
             buf = self._slot_buffers.get(slot)
             if buf is None or buf.numel() < numel:
                 buf = self._make_device_buffer(self.max_numel or numel)

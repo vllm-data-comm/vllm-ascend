@@ -136,6 +136,7 @@ def load_worker_methods():
         "LwdUpPayloadLayout": up_payload.LwdUpPayloadLayout,
         "lwd_get_data_plane": lambda: None,
         "lwd_logger": fake_logger_module.lwd_logger,
+        "lwd_observability": NS(enabled=False, request_snapshot=lambda message: None),
         "_LWD_EARLY_RECV_DEQUEUE_TIMEOUT_S": 0.0005,
         "_LWD_EARLY_RECV_ERROR_SLEEP_S": 0.01,
         "_LWD_EARLY_RECV_LOOP_SLEEP_S": 0.002,
@@ -208,6 +209,9 @@ class FakeDataPlane:
         self.requests.append(request)
         self.futures.append(future)
         return future
+
+    def reset_connection(self, connection: object) -> None:
+        pass
 
     def abort_connection(self, connection: object, error: RuntimeError) -> None:
         self.aborted_connections.append(connection)
@@ -292,6 +296,8 @@ def worker(monkeypatch: pytest.MonkeyPatch):
     instance.device = "cpu"
     instance.rank = 0
     instance._lwd_dp_idx = 0
+    instance._lwd_dynamic_membership = False
+    instance._lwd_is_early_recv_endpoint = True
     instance._lwd_up_layout = up_payload.LwdUpPayloadLayout(hidden_size=4)
     instance._lwd_up_hidden_size = instance._lwd_up_layout.hidden_size
     instance._lwd_up_tail_sizes = instance._lwd_up_layout.tail_sizes_per_token
@@ -944,3 +950,70 @@ def test_sidecar_reregistration_allows_reused_seqno_zero(worker, monkeypatch: py
         (DEFAULT_CONNECTION, lwd_types.LwdChannelType.UP, 0),
         [("new", 2)],
     )
+
+
+def test_hixl_early_recv_uses_the_peers_registered_window() -> None:
+    worker = Worker()
+    worker._init_lwd_early_recv_state()
+    worker._lwd_is_hixl = True
+    worker._lwd_up_layout = NS(numel=lambda tokens: 4)
+    worker._lwd_up_hidden_size = 4
+    worker._lwd_up_tail_sizes = ()
+    data_plane = FakeDataPlane()
+    worker_globals["lwd_get_data_plane"] = lambda: data_plane
+    window = FakeBuffer(4)
+
+    class Stager:
+        def __init__(self) -> None:
+            self.allocations = []
+
+        def allocate(self, seqno, numel, *, buffer=None, slot=None):
+            self.allocations.append((seqno, numel, buffer, slot))
+            return buffer or FakeBuffer(numel), slot or 0
+
+        def plan_recv_segments(self, **kwargs):
+            return []
+
+        def allocation_event(self, slot):
+            return None
+
+    stager = Stager()
+    worker._lwd_stager = stager
+    peer = NS(arena=NS(payload=lambda *args, **kwargs: NS(tensor=window)))
+    runtime = NS(peer=lambda connection: peer)
+    module = types.ModuleType("vllm_ascend.distributed.lwd_data_plane.hixl.lwd_hixl_runtime")
+    module.lwd_get_hixl_runtime = lambda: runtime
+    sys.modules[module.__name__] = module
+    fields = pre_recv.hint_fields(make_hint(1, ["req"], [1], [0], [1]))
+    assert fields is not None
+
+    worker._lwd_submit_early_recv(fields)
+
+    assert stager.allocations[0][2:] == (window, 1)
+    assert data_plane.requests[0].recv_buffer is window
+
+
+def test_hixl_poll_error_is_reported_to_its_connection(worker) -> None:
+    worker._lwd_is_hixl = True
+    worker._lwd_dynamic_membership = True
+
+    class PeerError(RuntimeError):
+        def __init__(self) -> None:
+            self.connection = DEFAULT_CONNECTION
+            super().__init__("poll failed")
+
+    def fail_poll() -> None:
+        raise PeerError()
+
+    module = types.ModuleType("vllm_ascend.distributed.lwd_data_plane.hixl.lwd_hixl_runtime")
+    module.LwdHixlPeerError = PeerError
+    module.lwd_get_hixl_runtime = lambda: NS(poll=fail_poll)
+    sys.modules[module.__name__] = module
+    worker._irecv_hint_mqs = {DEFAULT_CONNECTION: NS(dequeue=lambda timeout: (_ for _ in ()).throw(TimeoutError()))}
+    worker._irecv_done_mqs[DEFAULT_CONNECTION].on_enqueue = worker._lwd_early_recv_stop.set
+
+    worker._lwd_early_recv_loop()
+
+    connection, kind, seqno, detail = worker._irecv_done_mqs[DEFAULT_CONNECTION].items[0]
+    assert (connection, kind, seqno) == (DEFAULT_CONNECTION, "error", -1)
+    assert "poll failed" in detail
