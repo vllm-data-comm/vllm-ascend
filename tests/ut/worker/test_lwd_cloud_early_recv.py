@@ -136,6 +136,14 @@ def load_worker_methods():
         "LwdUpPayloadLayout": up_payload.LwdUpPayloadLayout,
         "lwd_get_data_plane": lambda: None,
         "lwd_logger": fake_logger_module.lwd_logger,
+        # The extracted worker methods also reference the observability
+        # singleton (guarded heartbeats plus failure snapshots); mirror
+        # its surface with the flag off so those guards stay closed.
+        "lwd_observability": NS(
+            enabled=False,
+            heartbeat=lambda *args, **kwargs: None,
+            request_snapshot=lambda *args, **kwargs: None,
+        ),
         "_LWD_EARLY_RECV_DEQUEUE_TIMEOUT_S": 0.0005,
         "_LWD_EARLY_RECV_ERROR_SLEEP_S": 0.01,
         "_LWD_EARLY_RECV_LOOP_SLEEP_S": 0.002,
@@ -244,6 +252,8 @@ def make_hint(
         sum(rows),
         0,
         connection_id=connection,
+        session_id="edge-session",
+        boot_id="cloud-boot",
         req_ids=req_ids,
         rows=rows,
         prompt_offsets=offsets,
@@ -368,6 +378,26 @@ def test_completion_reports_cumulative_rows_and_releases_device(worker) -> None:
     assert worker._data_plane.futures[0].events == ["done", "result", "staged_done", "result", "release"]
     assert worker._early_recv_last_delivered[DEFAULT_CONNECTION] == 1
     assert not worker._early_recv_futures
+
+
+def test_hint_registers_the_peer_generation_pair_in_this_process(worker, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The real-machine multi-TP gap: the EngineCore process owned the
+    handshake registration while each TP worker process derives seeds
+    from a registry that was never populated, so the worker's first UP
+    recv tripped LwdScramblePeerUnregisteredError.  The hint is the
+    engine->worker carrier -- refreshing the registration from it must
+    make the v4 seed gate pass inside this process."""
+    import vllm.distributed.lwd.lwd_payload_scrambler as scrambler
+
+    instance = scrambler.LwdPayloadScrambler(custom_factor="")
+    monkeypatch.setattr(scrambler, "_LWD_PROCESS_SCRAMBLER", instance)
+    with pytest.raises(scrambler.LwdScramblePeerUnregisteredError):
+        instance.seed_for(connection=DEFAULT_CONNECTION, channel="lwd_up", seqno=0, num_elements=8)
+
+    start_early_irecv(worker, make_hint(0, ["a"], [2], [0], [2]))
+
+    seed = instance.seed_for(connection=DEFAULT_CONNECTION, channel="lwd_up", seqno=0, num_elements=8)
+    assert isinstance(seed, int)
 
 
 def test_refill_done_reports_nonce_after_staging_before_watermark(worker) -> None:
