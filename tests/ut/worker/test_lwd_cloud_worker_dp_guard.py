@@ -95,6 +95,10 @@ def _extract_worker() -> tuple[type, dict]:
             info=lambda *args: None,
             error=lambda *args: None,
         ),
+        "lwd_file_logger": SimpleNamespace(
+            info=lambda *args: None,
+            error=lambda *args: None,
+        ),
         "lwd_observability": SimpleNamespace(enabled=False),
         "torch": SimpleNamespace(npu=SimpleNamespace(set_device=lambda device: None)),
         "_LWD_EARLY_RECV_DEQUEUE_TIMEOUT_S": 0.0,
