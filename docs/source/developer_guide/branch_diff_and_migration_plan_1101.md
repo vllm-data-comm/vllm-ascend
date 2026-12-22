@@ -94,11 +94,11 @@ main 的 `vllm/config/lwd/topology.py` 已有：
 - `:150-163`：`LwdDPConnection(edge_id, cloud_id, dp_idx, edge, cloud)`。
 - `:165-192`：包含多个 edges/clouds 和 `instance_links` 的 topology。
 - `:291-361`：scene、link 约束及连接展开。
-- `cloud_share`、`lwd_cluster` 等场景及 full-mesh 表达。
+- `cloud_share`、`maas` 等场景及 full-mesh 表达。
 
 因此不需要恢复 23 的独立 role registry YAML。应复用 main 的 typed topology，把旧 registry 的地址、端口、rank、端点轮转和冲突校验语义并入 Config→Spec 派生。
 
-当前配置的一个明确缺口是 `topology.py:301-321`：coordination 只允许 `cloud_share`，`lwd_cluster` 反而被禁止。`vllm/config/lwd/coordination.py` 也缺少旧分支的 `placement_only`、多值 URL 和 probe 参数。这些是网关工作域需要补齐的配置，不是重建拓扑模型的理由。
+当前配置的一个明确缺口是 `topology.py:301-321`：coordination 只允许 `cloud_share`，`maas` 反而被禁止。`vllm/config/lwd/coordination.py` 也缺少旧分支的 `placement_only`、多值 URL 和 probe 参数。这些是网关工作域需要补齐的配置，不是重建拓扑模型的理由。
 
 #### B. main 控制面更先进，但存在两个硬编码单边限制
 
@@ -296,7 +296,7 @@ flowchart LR
 
 ### WP1：扩展新配置与拓扑，不恢复旧 registry
 
-1. 复用现有 `LwdTopology` 的 `cloud_share`、`lwd_cluster`、edges/clouds、`instance_links` 和 DP 连接展开；只补缺失约束与运行时映射，不重新设计一套多边拓扑。
+1. 复用现有 `LwdTopology` 的 `cloud_share`、`maas`、edges/clouds、`instance_links` 和 DP 连接展开；只补缺失约束与运行时映射，不重新设计一套多边拓扑。
 2. 复用 link/connection 和 Config→Spec 派生机制，统一生成控制端点、数据通道、rank 和 engine 映射。
 3. 将旧 registry YAML 中有价值的信息迁移为派生规则或校验；旧 `control_url` 多值、健康检查等参数按新控制面语义在同一变更集中补齐。
 4. 启动时 fail-fast：重复实例、非法引用、rank/地址冲突、不完整的连接矩阵、双仓能力不匹配均不得延迟到运行期报错。
@@ -435,7 +435,7 @@ flowchart LR
 | 编号 | 功能/行为 | main 保留或迁移方式 | 工作域 |
 | --- | --- | --- | --- |
 | M01 | 多边一云（2E1C、cloud_share） | 多 session、云内唯一请求 ID、按边 seqno/C2E/DOWN | WP2～WP4 |
-| M02 | 一边多云、多边多云（lwd_cluster、full mesh） | ConnectionId、连接账户、完整控制/数据通道 | WP1～WP4 |
+| M02 | 一边多云、多边多云（maas、full mesh） | ConnectionId、连接账户、完整控制/数据通道 | WP1～WP4 |
 | M03 | 云内多 DP/engine | 保留 main 原生 DP engine、DP wave、ADD/start_wave，扩为跨云连接映射 | WP2～WP4 |
 | M04 | 请求级选 cloud/engine、准入后终身绑定 | 扩展现有负载评分与 `LwdCloudDpAccount`，不恢复实例分桶调度 | WP3 |
 | M05 | CLI 多实例、full-duplex、多前端与云 1:1 pin | 复用 main topology/启动编排，补布局合成和身份交叉校验 | WP5～WP6 |
