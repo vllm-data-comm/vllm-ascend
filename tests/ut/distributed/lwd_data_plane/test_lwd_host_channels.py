@@ -185,14 +185,14 @@ def _instance(identity: int, prefix: str, *, cloud: bool) -> dict[str, Any]:
 
 
 def _host_config(role: str, *, deployment: str = "in_process") -> LwdConfig:
-    """cloud_share (2 edges, 1 cloud) and lwd_cluster (1 edge, 2 clouds)."""
+    """cloud_share (2 edges, 1 cloud) and maas (1 edge, 2 clouds)."""
     edges = 2 if role == "cloud" else 1
     clouds = 1 if role == "cloud" else 2
     topology = LwdTopology.from_dict(
         {
             "deployment": {
                 "mode": 0,
-                "scene": "cloud_share" if role == "cloud" else "lwd_cluster",
+                "scene": "cloud_share" if role == "cloud" else "maas",
                 "edges_num": edges,
                 "clouds_num": clouds,
                 "data_plane_comm": "host",
@@ -245,14 +245,14 @@ def _single_instance_config(role: str, *, dp_count: int = 2) -> LwdConfig:
     return LwdConfig.from_topology("host_topology.yaml", role, 0, topology)
 
 
-def _edge_share_config() -> LwdConfig:
-    """edge_share: one physical edge engine serves two logical edges, each
+def _iaas_config() -> LwdConfig:
+    """iaas: one physical edge engine serves two logical edges, each
     connected to its own cloud DP over a one-to-one instance link."""
     topology = LwdTopology.from_dict(
         {
             "deployment": {
                 "mode": 0,
-                "scene": "edge_share",
+                "scene": "iaas",
                 "edges_num": 2,
                 "clouds_num": 2,
                 "data_plane_comm": "host",
@@ -298,13 +298,13 @@ def _init(monkeypatch, config: LwdConfig, *, dp_identity: tuple[int, int] = (0, 
     lwd_host_channels.lwd_init_host_channels()
 
 
-def _edge_share_topology() -> LwdTopology:
+def _iaas_topology() -> LwdTopology:
     """Two 1:1 edge/cloud pairs -- the multi-frontend shared-engine scene."""
     return LwdTopology.from_dict(
         {
             "deployment": {
                 "mode": 0,
-                "scene": "edge_share",
+                "scene": "iaas",
                 "edges_num": 2,
                 "clouds_num": 2,
                 "data_plane_comm": "host",
@@ -413,11 +413,11 @@ def test_edge_builds_no_listener(monkeypatch) -> None:
     assert all(config.listener is None for config in (io.config for io in ios.values()))
 
 
-def test_edge_share_shared_engine_owns_every_logical_edge(monkeypatch) -> None:
+def test_iaas_shared_engine_owns_every_logical_edge(monkeypatch) -> None:
     """The one physical edge engine serves both frontends, so it must hold the
     IO of every logical edge; a per-instance view would drop the non-primary
     edge's links and fail its first UP submit with "no host send IO"."""
-    _init(monkeypatch, _edge_share_config())
+    _init(monkeypatch, _iaas_config())
 
     assert _Listener.created == []
     assert lwd_host_channels._UCX_LISTENERS == {}
@@ -559,7 +559,7 @@ def test_linked_teardown_hook_fails_only_the_restarted_cloud(monkeypatch: pytest
         "register_cloud_restart_hook",
         hooks.append,
     )
-    topology = _edge_share_topology()
+    topology = _iaas_topology()
     connections = tuple(connection for edge in topology.edges for connection in topology.connections("edge", edge.id))
     _run_init(monkeypatch, topology, role="edge", instance_id=0, connections=connections)
     (teardown,) = hooks
@@ -580,9 +580,9 @@ def test_linked_teardown_hook_fails_only_the_restarted_cloud(monkeypatch: pytest
 
 
 def _runtime_add_connection() -> LwdDPConnection:
-    """Pair 1's connection of the edge_share fixture: absent from the
+    """Pair 1's connection of the iaas fixture: absent from the
     startup plan, added at runtime."""
-    topology = _edge_share_topology()
+    topology = _iaas_topology()
     (connection,) = topology.connections("edge", 1)
     return connection
 
@@ -592,7 +592,7 @@ def _run_edge_init_with_pair_zero_only(
 ) -> None:
     """Boot the shared edge engine with only pair 0 wired, as if the yaml
     that started it planned a single instance."""
-    topology = _edge_share_topology()
+    topology = _iaas_topology()
     (pair_zero,) = topology.connections("edge", 0)
     _run_init(
         monkeypatch,
