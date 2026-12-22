@@ -329,37 +329,51 @@ def test_failed_transfer_and_cancel_fail_closed() -> None:
 
 
 def _load_queue_module() -> Any:
-    class _BaseQueue:
-        def __init__(self, connection: Any, channel_type: Any, op: str) -> None:
-            self.connection = connection
-            self.channel_type = channel_type
-            self.op = op
-
-        def abort(self, error: BaseException) -> None:
-            self.abort_error = error
-
-        @staticmethod
-        def _validate_stage_segments(request: Any) -> None:
-            for dst, src_offset, numel in request.stage_segments or ():
-                assert src_offset >= 0 and numel >= 0
-                assert src_offset + numel <= request.num_elements
-                assert dst.numel() == numel
-
     class _Future:
         def __init__(self, request: Any, handles: list[Any], event: Any, **kwargs: Any) -> None:
             self.request = request
             self.event = event
             self.kwargs = kwargs
 
-    base = types.ModuleType("vllm.distributed.lwd.lwd_transfer_queue")
-    base.LwdBaseTransferQueue = _BaseQueue
     future = types.ModuleType("vllm.distributed.lwd.lwd_transfer_future")
     future.LwdTransferFuture = _Future
     types_mod = types.ModuleType("vllm.distributed.lwd.lwd_types")
+    types_mod.ConnectionId = object
     types_mod.LwdChannelType = types.SimpleNamespace(UP="UP", DOWN="DOWN")
-    old_modules = {name: sys.modules.get(name) for name in (base.__name__, future.__name__, types_mod.__name__)}
-    sys.modules.update({base.__name__: base, future.__name__: future, types_mod.__name__: types_mod})
+    types_mod.LwdLinkError = RuntimeError
+    types_mod.LwdTransferRequest = object
+    scrambler_name = "vllm.distributed.lwd.lwd_payload_scrambler"
+    scrambler_spec = importlib.util.spec_from_file_location(
+        scrambler_name,
+        VLLM_ROOT / "vllm/distributed/lwd/lwd_payload_scrambler.py",
+    )
+    assert scrambler_spec is not None and scrambler_spec.loader is not None
+    scrambler = importlib.util.module_from_spec(scrambler_spec)
+    sys.modules[scrambler_name] = scrambler
+    scrambler_spec.loader.exec_module(scrambler)
+    support_modules = {
+        "torch": types.ModuleType("torch"),
+        "vllm.distributed.lwd.lwd_transfer_future": future,
+        "vllm.distributed.lwd.lwd_types": types_mod,
+        "vllm.logger": types.SimpleNamespace(logger=types.SimpleNamespace(warning=lambda *args: None)),
+        "vllm.v1.lwd_comm.data_comm.ucx_channel": types.SimpleNamespace(LwdHostDoneEvent=object),
+        "vllm.v1.lwd_observability": types.SimpleNamespace(
+            lwd_observability=types.SimpleNamespace(count=lambda *args: None)
+        ),
+    }
+    old_modules = {name: sys.modules.get(name) for name in support_modules}
+    sys.modules.update(support_modules)
+    base_name = "vllm.distributed.lwd.lwd_transfer_queue"
+    base_spec = importlib.util.spec_from_file_location(
+        base_name,
+        VLLM_ROOT / "vllm/distributed/lwd/lwd_transfer_queue.py",
+    )
+    assert base_spec is not None and base_spec.loader is not None
+    base = importlib.util.module_from_spec(base_spec)
+    old_base = sys.modules.get(base_name)
+    sys.modules[base_name] = base
     try:
+        base_spec.loader.exec_module(base)
         return _load_module(
             "lwd_hixl_transfer_queue",
             "vllm_ascend/distributed/lwd_data_plane/hixl/lwd_hixl_transfer_queue.py",
@@ -370,6 +384,10 @@ def _load_queue_module() -> Any:
                 sys.modules.pop(name, None)
             else:
                 sys.modules[name] = old
+        if old_base is None:
+            sys.modules.pop(base_name, None)
+        else:
+            sys.modules[base_name] = old_base
 
 
 class _QueueEvent:
@@ -408,6 +426,12 @@ class _QueueTensor:
     def data_ptr(self) -> int:
         return self.addr
 
+    def detach(self) -> _QueueTensor:
+        return self
+
+    def clone(self) -> _QueueTensor:
+        return _QueueTensor(self.addr, self.nbytes)
+
     def numel(self) -> int:
         return self.nbytes // 2
 
@@ -444,6 +468,21 @@ def _queue_npu() -> tuple[Any, _QueueStream, list[_QueueStream]]:
     return types.SimpleNamespace(npu=npu, bfloat16="bf16", int64="int64"), producer, created
 
 
+@dataclass
+class _QueueSendRequest:
+    channel: Any
+    tensor: Any
+    op: str = "send"
+    num_elements: int = 4
+    seqno: int = 0
+    aux_tensor: Any = None
+    aux_num_elements: int = 0
+    aux_dtype: Any = None
+    recv_buffer: Any = None
+    recv_buffer_ready_event: Any = None
+    stage_segments: Any = None
+
+
 def _queue_for(queues: Any, role: str, channel_name: str, op: str) -> tuple[Any, Any, _Engine]:
     engine = _Engine()
     channels = _load_module("lwd_hixl_channels", "vllm_ascend/distributed/lwd_data_plane/hixl/lwd_hixl_channels.py")
@@ -453,7 +492,7 @@ def _queue_for(queues: Any, role: str, channel_name: str, op: str) -> tuple[Any,
         channel=lambda channel_type, operation: channel,
         arena=arena_module.LwdHixlDeviceArena(_QueueTensor(4096, 1024), _arena(4096)),
     )
-    return queues.LwdHixlTransferQueue("connection", channel_name, op, peer), channel, engine
+    return queues.LwdHixlTransferQueue(_RuntimeConnectionId(), channel_name, op, peer), channel, engine
 
 
 def test_concurrent_completion_queries_bind_payload_only_once() -> None:
@@ -571,6 +610,73 @@ def test_queue_rejects_a_mismatched_receive_buffer_before_requesting_read() -> N
     assert engine.transfers == []
 
 
+def test_queue_send_uses_shared_snapshot_and_scramble(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queues = _load_queue_module()
+    queues.torch, _producer, _streams = _queue_npu()
+    queue, _channel, _engine = _queue_for(queues, "edge", "UP", "send")
+    scrambled: list[tuple[Any, int]] = []
+    scrambler = types.SimpleNamespace(
+        seed_for=lambda **kwargs: 23,
+        scramble=lambda tensor, seed: scrambled.append((tensor, seed)),
+    )
+    scrambler_module = sys.modules["vllm.distributed.lwd.lwd_payload_scrambler"]
+    monkeypatch.setattr(scrambler_module, "lwd_payload_scrambler_initialized", lambda: True)
+    monkeypatch.setattr(scrambler_module, "lwd_get_payload_scrambler", lambda: scrambler)
+    source = _QueueTensor(10000, 8)
+    request = _QueueSendRequest(
+        channel=types.SimpleNamespace(name="UP", value="lwd_up"),
+        tensor=source,
+    )
+
+    result = queue.submit(request)
+
+    snapshot = result.kwargs["keepalive"][0]
+    assert snapshot is not source
+    assert scrambled == [(snapshot, 23)]
+
+
+def test_queue_receive_descrambles_before_staging(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    queues = _load_queue_module()
+    queues.torch, _producer, _streams = _queue_npu()
+    queue, channel, _engine = _queue_for(queues, "cloud", "UP", "recv")
+    payload = queue._peer.arena.payload("UP", 0, num_elements=4, dtype="bf16")
+    host = _QueueTensor(0, 4)
+    request = types.SimpleNamespace(
+        seqno=0,
+        num_elements=4,
+        aux_num_elements=0,
+        aux_dtype=None,
+        recv_buffer=payload.tensor,
+        recv_buffer_ready_event=None,
+        stage_segments=[(host, 0, 2)],
+    )
+    monkeypatch.setattr(queues, "lwd_scramble_seed_for", lambda req: 17, raising=False)
+    descrambled: list[tuple[Any, int]] = []
+
+    def descramble(tensor: Any, seed: int) -> None:
+        assert host.copies == []
+        descrambled.append((tensor, seed))
+
+    monkeypatch.setattr(
+        sys.modules["vllm.distributed.lwd.lwd_payload_scrambler"],
+        "lwd_get_payload_scrambler",
+        lambda: types.SimpleNamespace(descramble=descramble),
+    )
+
+    result = queue._execute(request, None)
+    channel.handle(_notice("UP", "UP_READY", 0, byte_length=8))
+
+    assert result.event.query()
+    assert len(descrambled) == 1
+    assert descrambled[0][0].data_ptr() == payload.tensor.data_ptr()
+    assert descrambled[0][1] == 17
+    assert host.copies
+
+
 def test_queue_cloud_up_binds_receive_visibility_and_d2h() -> None:
     queues = _load_queue_module()
     queues.torch, _producer, streams = _queue_npu()
@@ -630,37 +736,7 @@ def test_queue_edge_down_reads_and_copies_to_the_requested_buffer() -> None:
 
 
 def test_queue_packs_send_and_emits_exactly_one_hixl_write() -> None:
-    class _BaseQueue:
-        def __init__(self, connection: Any, channel_type: Any, op: str) -> None:
-            self.connection = connection
-            self.channel_type = channel_type
-            self.op = op
-
-    class _Future:
-        def __init__(self, request: Any, handles: list[Any], event: Any, **kwargs: Any) -> None:
-            self.request = request
-            self.event = event
-            self.kwargs = kwargs
-
-    base = types.ModuleType("vllm.distributed.lwd.lwd_transfer_queue")
-    base.LwdBaseTransferQueue = _BaseQueue
-    future = types.ModuleType("vllm.distributed.lwd.lwd_transfer_future")
-    future.LwdTransferFuture = _Future
-    types_mod = types.ModuleType("vllm.distributed.lwd.lwd_types")
-    types_mod.LwdChannelType = types.SimpleNamespace(UP="UP", DOWN="DOWN")
-    old_modules = {name: sys.modules.get(name) for name in (base.__name__, future.__name__, types_mod.__name__)}
-    sys.modules.update({base.__name__: base, future.__name__: future, types_mod.__name__: types_mod})
-    try:
-        queues = _load_module(
-            "lwd_hixl_transfer_queue",
-            "vllm_ascend/distributed/lwd_data_plane/hixl/lwd_hixl_transfer_queue.py",
-        )
-    finally:
-        for name, old in old_modules.items():
-            if old is None:
-                sys.modules.pop(name, None)
-            else:
-                sys.modules[name] = old
+    queues = _load_queue_module()
 
     class _EventNpu:
         def __init__(self) -> None:
@@ -698,6 +774,12 @@ def test_queue_packs_send_and_emits_exactly_one_hixl_write() -> None:
         def data_ptr(self) -> int:
             return self.addr
 
+        def detach(self) -> _Tensor:
+            return self
+
+        def clone(self) -> _Tensor:
+            return _Tensor(self.addr, self.nbytes)
+
         def narrow(self, dim: int, offset: int, length: int) -> _Tensor:
             return _Tensor(self.addr + offset, length)
 
@@ -729,7 +811,7 @@ def test_queue_packs_send_and_emits_exactly_one_hixl_write() -> None:
         channel=lambda channel_type, op: channel,
         arena=arena_module.LwdHixlDeviceArena(_Tensor(4096, 1024), _arena(4096)),
     )
-    queue = queues.LwdHixlTransferQueue("connection", "UP", "send", peer)
+    queue = queues.LwdHixlTransferQueue(_RuntimeConnectionId(), "UP", "send", peer)
     request = types.SimpleNamespace(
         seqno=0,
         num_elements=4,

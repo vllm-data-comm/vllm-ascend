@@ -8,7 +8,10 @@ from importlib import import_module
 from typing import Any
 
 from vllm.distributed.lwd.lwd_transfer_future import LwdTransferFuture
-from vllm.distributed.lwd.lwd_transfer_queue import LwdBaseTransferQueue
+from vllm.distributed.lwd.lwd_transfer_queue import (
+    LwdBaseTransferQueue,
+    lwd_scramble_seed_for,
+)
 from vllm.distributed.lwd.lwd_types import LwdChannelType
 
 from .lwd_hixl_channels import LwdHixlTransfer
@@ -52,11 +55,6 @@ class LwdHixlTransferQueue(LwdBaseTransferQueue):
         self._channel = peer.channel(channel_type, op)
         self._transfer_stream: Any = None
         self._copy_stream: Any = None
-
-    @staticmethod
-    def _snapshot_send(request: Any) -> Any:
-        assert request.tensor is not None, "send requires tensor"
-        return request
 
     def abort(self, error: BaseException) -> None:
         self._channel._fail(error)
@@ -141,6 +139,13 @@ class LwdHixlTransferQueue(LwdBaseTransferQueue):
             if req.recv_buffer_ready_event is not None:
                 stream.wait_event(req.recv_buffer_ready_event)
             destination = self._receive_tensor(req, payload.tensor)
+            seed = lwd_scramble_seed_for(req)
+            if seed is not None:
+                from vllm.distributed.lwd.lwd_payload_scrambler import (
+                    lwd_get_payload_scrambler,
+                )
+
+                lwd_get_payload_scrambler().descramble(payload.tensor, seed=seed)
             if destination.data_ptr() != payload.tensor.data_ptr():
                 if req.stage_segments is not None:
                     raise ValueError("[LWD] cloud UP staging requires its registered arena view")
