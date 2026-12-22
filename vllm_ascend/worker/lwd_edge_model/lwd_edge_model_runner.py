@@ -90,9 +90,108 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
         )
 
         install_lwd_layer_trace(self.get_model())
+        self._lwd_log_lm_head_diag(self.get_model())
         self._lwd_load_tid2eid_tables()
         self.up_payload_layout = self._lwd_build_up_payload_layout()
         lwd_logger.info("[lwd-edge] UP payload layout %s", self.up_payload_layout)
+
+    def _lwd_log_lm_head_diag(self, model: torch.nn.Module) -> None:
+        """Log the edge lm_head/PP wiring once at load time."""
+        from vllm.distributed.parallel_state import get_pp_group
+
+        lm_head_name = "missing"
+        lm_head_type = "missing"
+        lm_head_shape: tuple[int, ...] | str = "?"
+        lm_head_head: list[list[float]] | str = "?"
+        lm_head_range: tuple[float, float] | str = "?"
+        for name, module in model.named_modules():
+            if name == "lm_head" or name.endswith(".lm_head"):
+                lm_head_name = name
+                lm_head_type = type(module).__name__
+                weight = getattr(module, "weight", None)
+                if weight is not None and hasattr(weight, "shape"):
+                    lm_head_shape = tuple(weight.shape)
+                    try:
+                        lm_head_head = weight[:1, :8].detach().float().tolist()
+                        lm_head_range = (
+                            weight.min().item(),
+                            weight.max().item(),
+                        )
+                    except Exception:  # noqa: BLE001
+                        lm_head_head = "?"
+                        lm_head_range = "?"
+                break
+        pp = get_pp_group()
+        lwd_logger.info(
+            "[Lwd][edge-diag] pp_size=%d pp_last=%s vocab_size=%s "
+            "lm_head=%s type=%s weight_shape=%s weight_head=%s "
+            "weight_range=%s",
+            pp.world_size,
+            pp.is_last_rank,
+            getattr(self.model_config.hf_config, "vocab_size", None),
+            lm_head_name,
+            lm_head_type,
+            lm_head_shape,
+            lm_head_head,
+            lm_head_range,
+        )
+        output_head = None
+        try:
+            output_head = model.get_output_embeddings()
+        except Exception:  # noqa: BLE001
+            output_head = None
+        if output_head is None:
+            lwd_logger.info("[Lwd][edge-diag] output_head=missing")
+            return
+        output_name = next(
+            (name for name, module in model.named_modules() if module is output_head),
+            "unknown",
+        )
+        output_weight = getattr(output_head, "weight", None)
+        output_shape: tuple[int, ...] | str = "?"
+        output_range: tuple[float, float] | str = "?"
+        if output_weight is not None and hasattr(output_weight, "shape"):
+            output_shape = tuple(output_weight.shape)
+            try:
+                output_range = (
+                    output_weight.min().item(),
+                    output_weight.max().item(),
+                )
+            except Exception:  # noqa: BLE001
+                output_range = "?"
+        lwd_logger.info(
+            "[Lwd][edge-diag] output_head=%s type=%s weight_shape=%s "
+            "weight_range=%s tie_word_embeddings=%s",
+            output_name,
+            type(output_head).__name__,
+            output_shape,
+            output_range,
+            getattr(self.model_config.hf_config, "tie_word_embeddings", None),
+        )
+        embed_name = "missing"
+        embed_type = "missing"
+        embed_shape: tuple[int, ...] | str = "?"
+        embed_range: tuple[float, float] | str = "?"
+        for name, module in model.named_modules():
+            if name == "embed_tokens" or name.endswith(".embed_tokens"):
+                embed_name = name
+                embed_type = type(module).__name__
+                weight = getattr(module, "weight", None)
+                if weight is not None and hasattr(weight, "shape"):
+                    embed_shape = tuple(weight.shape)
+                    try:
+                        embed_range = (weight.min().item(), weight.max().item())
+                    except Exception:  # noqa: BLE001
+                        embed_range = "?"
+                break
+        lwd_logger.info(
+            "[Lwd][edge-diag] embed_tokens=%s type=%s weight_shape=%s "
+            "weight_range=%s",
+            embed_name,
+            embed_type,
+            embed_shape,
+            embed_range,
+        )
 
     def _lwd_build_up_payload_layout(self) -> LwdUpPayloadLayout:
         """The UP segments this edge sends; the cloud derives the same from its config."""
@@ -339,6 +438,51 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
         for req_id in finished_req_ids:
             self._lwd_engram_prompts.pop(req_id, None)
 
+    def _lwd_log_unembed_diag(
+        self,
+        seqno: int,
+        hidden_states: torch.Tensor,
+        logits: torch.Tensor,
+        batch_meta: LwdUnembedBatch,
+    ) -> None:
+        """Debug-only D2H summary of edge replay inputs (LWD INFO gated)."""
+        if not lwd_logger.isEnabledFor(logging.INFO):
+            return
+        if hidden_states.numel() == 0 or logits.numel() == 0:
+            lwd_logger.info(
+                "[Lwd][edge-diag] seqno=%d reqs=%s hidden_shape=%s logits_shape=%s "
+                "ranks=%s accepts=%s",
+                seqno,
+                batch_meta.req_ids,
+                tuple(hidden_states.shape),
+                tuple(logits.shape),
+                batch_meta.top_id_ths,
+                batch_meta.num_accept_tokens,
+            )
+            return
+        hidden_row = hidden_states[0].detach().float()
+        logits_row = logits[0].detach().float()
+        top_vals, top_ids = torch.topk(logits_row, min(5, logits_row.numel()))
+        lwd_logger.info(
+            "[Lwd][edge-diag] seqno=%d reqs=%s hidden_shape=%s "
+            "hidden_row0_l2=%.4f hidden_row0_head=%s logits_shape=%s "
+            "logits_dtype=%s logits_row0_l2=%.4f logits_row0_min=%.4f "
+            "logits_row0_max=%.4f top5=%s ranks=%s accepts=%s",
+            seqno,
+            batch_meta.req_ids,
+            tuple(hidden_states.shape),
+            hidden_row.norm().item(),
+            hidden_row[:8].tolist(),
+            tuple(logits.shape),
+            logits.dtype,
+            logits_row.norm().item(),
+            logits_row.min().item(),
+            logits_row.max().item(),
+            list(zip(top_ids.tolist(), [round(v, 3) for v in top_vals.tolist()])),
+            batch_meta.top_id_ths,
+            batch_meta.num_accept_tokens,
+        )
+
     @torch.inference_mode()
     def execute_lwd_unembed(self, seqno: int, batch_meta: LwdUnembedBatch) -> ModelRunnerOutput:
         model = self.get_model()
@@ -375,6 +519,7 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
         # interface present on both wrapper and monolithic models.
         logits = model.compute_logits(hidden_states)  # (rows_total, V)
         _t_lm = time.monotonic()
+        self._lwd_log_unembed_diag(seqno, hidden_states, logits, batch_meta)
         # L5 parity check: the first row's top-20 compared entrywise
         # against the cloud sampler's [layer-trace] top-20 — any rank
         # swap is a direct view of replay drift.

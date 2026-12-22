@@ -1447,6 +1447,25 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         sm_sel = sampled[:, 0] if full_cover else sampled[idx][:, 0]
         ranks = [self._lwd_token_rank_encoder.encode(lg_sel, sm_sel)]
         hidden_packet = torch.cat([sample_hidden_states[i : i + 1] for i in idx])
+        if lwd_logger.isEnabledFor(logging.INFO):
+            # Debug-only D2H summary; gated so production stays sync-free.
+            hidden_row = hidden_packet[0].detach().float()
+            logits_row = lg_sel[0].detach().float()
+            top_vals, top_ids = torch.topk(logits_row, min(5, logits_row.numel()))
+            lwd_logger.info(
+                "[Lwd][cloud-diag] plain reqs=%s sampled=%s ranks=%s "
+                "hidden_shape=%s logits_shape=%s logits_dtype=%s "
+                "hidden_row0_l2=%.4f logits_row0_l2=%.4f top5=%s",
+                [batch_req_ids[i] for i in idx],
+                sm_sel.tolist(),
+                ranks[0].tolist(),
+                tuple(hidden_packet.shape),
+                tuple(lg_sel.shape),
+                lg_sel.dtype,
+                hidden_row.norm().item(),
+                logits_row.norm().item(),
+                list(zip(top_ids.tolist(), [round(v, 3) for v in top_vals.tolist()])),
+            )
         return LwdDownSelection(
             hidden_packet=hidden_packet,
             ranks=ranks,
@@ -1512,6 +1531,27 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         # all capped by the actual hidden row count — the row count is
         # the ground truth of real sampling positions
         counts_dev = torch.minimum(counts_all[vidx_d], vlen_d).to(torch.int32)
+        if lwd_logger.isEnabledFor(logging.INFO):
+            # Debug-only D2H summary; gated so production stays sync-free.
+            hidden_row = hidden_packet[0].detach().float()
+            logits_row = lg_rows[0].detach().float()
+            top_vals, top_ids = torch.topk(logits_row, min(5, logits_row.numel()))
+            lwd_logger.info(
+                "[Lwd][cloud-diag] spec rows=%d sampled=%s ranks=%s counts=%s "
+                "seg_lens=%s hidden_shape=%s logits_shape=%s logits_dtype=%s "
+                "hidden_row0_l2=%.4f logits_row0_l2=%.4f top5=%s",
+                n_rows,
+                sampled_rows.tolist(),
+                ranks[0].tolist(),
+                counts_dev.tolist(),
+                vlen_np.tolist(),
+                tuple(hidden_packet.shape),
+                tuple(lg_rows.shape),
+                lg_rows.dtype,
+                hidden_row.norm().item(),
+                logits_row.norm().item(),
+                list(zip(top_ids.tolist(), [round(v, 3) for v in top_vals.tolist()])),
+            )
         return LwdDownSelection(
             hidden_packet=hidden_packet,
             ranks=ranks,
