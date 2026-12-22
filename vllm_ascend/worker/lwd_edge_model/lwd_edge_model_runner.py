@@ -12,6 +12,7 @@ unchanged, this only restores the native worker↔runner division.
 
 from __future__ import annotations
 
+import logging
 import time
 from collections import deque
 from typing import TYPE_CHECKING
@@ -400,6 +401,15 @@ class LwdEdgeModelRunner(LwdBaseModelRunner):
         for accept, ranks in zip(batch_meta.num_accept_tokens, batch_meta.top_id_ths):
             sampled_token_ids.append(flat_ids[off : off + accept])
             off += len(ranks)
+        if lwd_logger.isEnabledFor(logging.INFO):
+            lwd_logger.info(
+                "[Lwd][edge-worker] decode seqno=%d token_ids=%s",
+                seqno,
+                {
+                    req_id: tokens
+                    for req_id, tokens in zip(batch_meta.req_ids, sampled_token_ids)
+                },
+            )
         _t_sel = time.monotonic()
         # [Lwd][perf] Temporary probes attributing single-request latency:
         # post_recv = posting the irecv; wait_tensor = waiting for the

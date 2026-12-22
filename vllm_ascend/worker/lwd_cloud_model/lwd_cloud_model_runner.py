@@ -13,6 +13,7 @@ runner class at init_device when ``lwd_config`` is set.
 
 from __future__ import annotations
 
+import logging
 import time
 from typing import TYPE_CHECKING, NamedTuple, cast
 
@@ -1272,6 +1273,24 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             # metadata to the engine, while each real channel endpoint sends
             # only its own DOWN tensor in the worker.
             self._lwd_pending_down_payload = payload
+            if lwd_logger.isEnabledFor(logging.INFO):
+                sampled = self._lwd_captured_sampler_output.sampled_token_ids
+                if sampled is not None and sampled.dim() == 2:
+                    # Debug logging forces one D2H copy per step; gate it
+                    # behind the LWD INFO level so production stays sync-free.
+                    sampled_list = sampled.tolist()
+                    req_ids = captured[4]
+                    discard_mask = captured[5]
+                    lwd_logger.info(
+                        "[Lwd][cloud-worker] decode token_ids=%s",
+                        {
+                            req_id: [token for token in tokens if token != -1]
+                            for req_id, tokens, discarded in zip(
+                                req_ids, sampled_list, discard_mask
+                            )
+                            if not discarded
+                        },
+                    )
         return output
 
     def take_lwd_pending_down_payload(self) -> list[LwdDownPayload] | None:
