@@ -85,10 +85,11 @@ def test_engram_tail_row_outside_the_table_leaves_an_empty_cell(monkeypatch) -> 
         image_token_id=10,
         image_pad_token_id=11,
     )
+    lookup = LwdEmbedLookup(weight, vocab_start=0, vocab_size=2)
     inputs = LwdEngramInputs(
         dims,
         torch.device("cpu"),
-        LwdEmbedLookup(weight, vocab_start=0, vocab_size=2),
+        lookup,
         max_num_tokens=2,
         max_num_reqs=2,
         num_spec_tokens=0,
@@ -98,6 +99,7 @@ def test_engram_tail_row_outside_the_table_leaves_an_empty_cell(monkeypatch) -> 
 
     # A row the cloud's table does not hold: the edge and the cloud disagree.
     foreign = torch.tensor([[4.0, 5.0], [2.0, 3.0]], dtype=torch.bfloat16)
+    foreign_digest = int(lookup._row_digests(foreign[0].unsqueeze(0)).item())
     inputs.add_prompt_chunk("foreign", start=0, prompt_len=2, spans=[], embeds=foreign)
 
     assert inputs._records["foreign"].tail_cells.tolist() == [1, LWD_NO_EMBED_ROW]
@@ -107,6 +109,9 @@ def test_engram_tail_row_outside_the_table_leaves_an_empty_cell(monkeypatch) -> 
     (report,) = inputs._tail_miss_reports
     assert (report.req_id, report.prompt_len, report.filled_positions) == ("foreign", 2, [1, 0])
     assert report.readback.tolist() == [LWD_NO_EMBED_ROW, 1]
+    # The digest of the missed row names the bits it arrived with, for pairing
+    # with the edge's tail trace.
+    assert report.digests.tolist() == [foreign_digest, int(lookup._row_digests(weight[1].unsqueeze(0)).item())]
 
     # The next fill reports the previous one: its readback has already landed,
     # so reporting it costs that step nothing. Only the missed row is named.
@@ -114,8 +119,9 @@ def test_engram_tail_row_outside_the_table_leaves_an_empty_cell(monkeypatch) -> 
 
     assert inputs._records["local"].tail_cells.tolist() == [1, 0]
     assert len(errors) == 1
-    _, req_id, misses, rows, missing_positions, prompt_len = errors[0]
+    _, req_id, misses, rows, missing_positions, missing_digests, prompt_len = errors[0]
     assert (req_id, misses, rows, missing_positions, prompt_len) == ("foreign", 1, 2, [1], 2)
+    assert missing_digests == [f"{foreign_digest & lwd_engram_inputs._LWD_DIGEST_UNSET_SIGN:#018x}"]
 
 
 def test_engram_miss_report_counts_only_the_rows_its_fill_wrote(monkeypatch) -> None:
@@ -131,16 +137,19 @@ def test_engram_miss_report_counts_only_the_rows_its_fill_wrote(monkeypatch) -> 
         image_token_id=10,
         image_pad_token_id=11,
     )
+    lookup = LwdEmbedLookup(weight, vocab_start=0, vocab_size=4)
     inputs = LwdEngramInputs(
         dims,
         torch.device("cpu"),
-        LwdEmbedLookup(weight, vocab_start=0, vocab_size=4),
+        lookup,
         max_num_tokens=4,
         max_num_reqs=1,
         num_spec_tokens=0,
     )
     errors: list[tuple] = []
     monkeypatch.setattr(lwd_engram_inputs, "lwd_logger", SimpleNamespace(error=lambda *args: errors.append(args)))
+    raw_digest = int(lookup._row_digests(weight.new_tensor([[9.0, 9.0]])).item())
+    foreign_digest = f"{raw_digest & lwd_engram_inputs._LWD_DIGEST_UNSET_SIGN:#018x}"
 
     # Every row misses the table, and the tail spans two chunks: the first
     # fills position 0, the second positions 2 and 1.
@@ -152,7 +161,7 @@ def test_engram_miss_report_counts_only_the_rows_its_fill_wrote(monkeypatch) -> 
 
     # The first fill's report: exactly its one row, not the whole window.
     assert len(errors) == 1
-    _, req_id, misses, rows, missing_positions, prompt_len = errors[0]
+    _, req_id, misses, rows, missing_positions, missing_digests, prompt_len = errors[0]
     assert (req_id, misses, rows, missing_positions, prompt_len) == ("req", 1, 1, [0], 3)
 
     # The second fill's report: exactly its two rows, not them plus the first
@@ -160,8 +169,9 @@ def test_engram_miss_report_counts_only_the_rows_its_fill_wrote(monkeypatch) -> 
     # instead of dropping it.
     inputs.release("req")
     assert len(errors) == 2
-    _, req_id, misses, rows, missing_positions, prompt_len = errors[1]
+    _, req_id, misses, rows, missing_positions, missing_digests, prompt_len = errors[1]
     assert (req_id, misses, rows, missing_positions, prompt_len) == ("req", 2, 2, [2, 1], 3)
+    assert missing_digests == [foreign_digest, foreign_digest]
 
 
 def test_engram_miss_report_is_not_dropped_when_no_fill_follows(monkeypatch) -> None:
@@ -199,7 +209,7 @@ def test_engram_miss_report_is_not_dropped_when_no_fill_follows(monkeypatch) -> 
     inputs.release("req")
 
     assert len(errors) == 1
-    _, req_id, misses, rows, missing_positions, prompt_len = errors[0]
+    _, req_id, misses, rows, missing_positions, missing_digests, prompt_len = errors[0]
     assert (req_id, misses, rows, missing_positions, prompt_len) == ("req", 1, 2, [1], 2)
 
 

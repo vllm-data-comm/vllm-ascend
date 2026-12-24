@@ -61,6 +61,8 @@ _LWD_NO_WINDOW_CELL = -1
 """Window cell that is not a prompt cell, as in the native lookback window."""
 _LWD_SPAN_FIELDS = 3
 """An image placeholder span is (start, length, token_id)."""
+_LWD_DIGEST_UNSET_SIGN = (1 << 64) - 1
+"""Mask reading an int64 row digest as the unsigned pattern the log prints."""
 
 
 @dataclass(frozen=True)
@@ -145,15 +147,20 @@ class _LwdEngramRecord:
 class _LwdTailMissReport:
     """Pending tail-miss report of one fill, read back on a later fill.
 
-    ``readback`` holds the looked-up id of every row the fill wrote, in the
-    fill's ``filled_positions`` order, so the report counts only the rows its
-    fill wrote and names the positions that missed. ``landed`` records the
+    ``readback`` and ``digests`` hold the looked-up id and the digest of every
+    row the fill wrote, in the fill's ``filled_positions`` order, so the report
+    counts only the rows its fill wrote and names the positions that missed.
+    The digest identifies the received row's bits, which the edge's tail trace
+    pairs with the digest of the token id its own table produces for the same
+    position: equal means the row arrived intact and matches no table row,
+    different means it was corrupted on the way. ``landed`` records the
     readback copies on the device and is queried, never waited on, before the
     host reads them; a fill later it has landed and reading costs nothing.
     ``None`` on a CPU device, where the copies are synchronous.
     """
 
     readback: torch.Tensor
+    digests: torch.Tensor
     landed: torch.npu.Event | None
     req_id: str
     prompt_len: int
@@ -377,26 +384,28 @@ class LwdEngramInputs:
         filled_slots = np.flatnonzero(mine).tolist()
         for slot, offset in zip(filled_slots, (positions[mine] - start).tolist()):
             record.tail_embeds[slot].copy_(embeds[offset])
-        ids = self._embed_lookup.lookup(record.tail_embeds)
+        ids, digests = self._embed_lookup.lookup_with_digests(record.tail_embeds)
         # Report the rows this fill wrote, not the window's state: the window
         # also holds the rows of earlier fills, whose outcome was already
         # reported and whose miss would otherwise be counted again by every
-        # later fill of the same tail. The ids travel as scalar device-to-pinned
-        # copies, one per filled row: an index tensor would be a synchronous
-        # H2D, and a whole-window comparison would read the window, not this
-        # fill's rows.
+        # later fill of the same tail. The ids and the digests travel as scalar
+        # device-to-pinned copies, one per filled row: an index tensor would be
+        # a synchronous H2D, and a whole-window comparison would read the
+        # window, not this fill's rows.
         readback = torch.empty(len(filled_slots), dtype=torch.int64, pin_memory=self._tail_miss_pinned)
+        digest_readback = torch.empty(len(filled_slots), dtype=torch.int64, pin_memory=self._tail_miss_pinned)
         landed: torch.npu.Event | None = None
         if self._tail_miss_pinned:
             landed = torch.npu.Event()
         for index, slot in enumerate(filled_slots):
             record.tail_cells[slot] = ids[slot]
             readback[index].copy_(ids[slot], non_blocking=True)
+            digest_readback[index].copy_(digests[slot], non_blocking=True)
         if landed is not None:
             landed.record()
         record.tail_filled[mine] = True
         self._tail_miss_reports.append(
-            _LwdTailMissReport(readback, landed, req_id, prompt_len, positions[mine].tolist())
+            _LwdTailMissReport(readback, digest_readback, landed, req_id, prompt_len, positions[mine].tolist())
         )
 
     def _report_tail_misses(self) -> None:
@@ -406,9 +415,11 @@ class LwdEngramInputs:
         with the device; one fill later the copy has landed and reading it
         costs nothing. The pending reports are drained in FIFO order, each
         counting exactly the rows its fill wrote, so a later fill can neither
-        drop an earlier one's report nor re-count its rows. A report whose
-        readback has not landed yet keeps its place and is retried on the next
-        drain; the event is queried, never waited on, so no drain syncs.
+        drop an earlier one's report nor re-count its rows. Every missed row
+        is named by position and by the digest of the bits it arrived with,
+        for pairing with the edge's tail trace. A report whose readback has
+        not landed yet keeps its place and is retried on the next drain; the
+        event is queried, never waited on, so no drain syncs.
         """
         while self._tail_miss_reports:
             report = self._tail_miss_reports[0]
@@ -416,19 +427,23 @@ class LwdEngramInputs:
                 return
             self._tail_miss_reports.popleft()
             ids = report.readback.tolist()
-            missing_positions = [
-                position for position, id_ in zip(report.filled_positions, ids) if id_ == LWD_NO_EMBED_ROW
+            digests = report.digests.tolist()
+            missing = [
+                (position, digest)
+                for position, id_, digest in zip(report.filled_positions, ids, digests)
+                if id_ == LWD_NO_EMBED_ROW
             ]
-            if not missing_positions:
+            if not missing:
                 continue
             lwd_logger.error(
                 "[LWD] Engram tail of %s holds %d of %d row(s) matching no row of the cloud's embedding table: "
                 "the edge and the cloud serve different weights, or the rows arrived corrupted "
-                "(missing_positions=%s prompt_len=%d); those cells are left empty",
+                "(missing_positions=%s digests=%s prompt_len=%d); those cells are left empty",
                 report.req_id,
-                len(missing_positions),
+                len(missing),
                 len(report.filled_positions),
-                missing_positions,
+                [position for position, _ in missing],
+                [f"{digest & _LWD_DIGEST_UNSET_SIGN:#018x}" for _, digest in missing],
                 report.prompt_len,
             )
 
