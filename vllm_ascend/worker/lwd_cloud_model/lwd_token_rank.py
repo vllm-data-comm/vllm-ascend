@@ -36,7 +36,8 @@ class LwdTokenRankEncoder:
         if allowed_bitmask is None:
             return ranks
         shifts = torch.arange(32, dtype=torch.int32, device=logits.device)
-        allowed = ((allowed_bitmask.unsqueeze(-1) >> shifts) & 1).bool().flatten(1)
+        words = allowed_bitmask.unsqueeze(-1).expand(-1, -1, 32).contiguous()
+        allowed = ((words >> shifts) & 1).bool().flatten(1)
         allowed = allowed[:, :vocab_size]
         if allowed.shape != logits.shape:
             raise ValueError("allowed bitmask does not match logits")

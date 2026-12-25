@@ -50,6 +50,26 @@ def test_constrained_rank_is_allowed_set_ordinal() -> None:
     assert codes.tolist() == [-1, -2, torch.iinfo(torch.int32).min, 0]
 
 
+def test_constrained_rank_materializes_mask_words_for_npu_shift(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_rshift = torch.Tensor.__rshift__
+
+    def npu_rshift(left: torch.Tensor, right: torch.Tensor) -> torch.Tensor:
+        if left.ndim == 3 and left.shape[-1] == 1 and right.numel() == 32:
+            raise RuntimeError("NPU right shift does not broadcast RHS")
+        return original_rshift(left, right)
+
+    monkeypatch.setattr(torch.Tensor, "__rshift__", npu_rshift)
+    codes = LwdTokenRankEncoder().encode(
+        torch.tensor([[3.0, 2.0, 1.0, 0.0]]),
+        torch.tensor([2]),
+        allowed_bitmask=torch.tensor([[0b0101]], dtype=torch.int32),
+    )
+
+    assert codes.tolist() == [-2]
+
+
 def test_full_mask_keeps_raw_rank() -> None:
     codes = LwdTokenRankEncoder().encode(
         torch.tensor([[3.0, 2.0, 1.0, 0.0]]),
