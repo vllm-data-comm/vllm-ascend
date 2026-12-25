@@ -24,6 +24,7 @@ from vllm.distributed.parallel_state import (
     get_tp_group,
 )
 from vllm.lwd_logger import lwd_logger
+from vllm.lwd_ttft import ttft
 from vllm.v1.lwd_observability import lwd_observability
 from vllm.v1.outputs import AsyncModelRunnerOutput, ModelRunnerOutput
 
@@ -224,16 +225,21 @@ class LwdCloudWorker(LwdWorkerBase):
 
     def execute_model(self, scheduler_output: SchedulerOutput) -> ModelRunnerOutput | AsyncModelRunnerOutput | None:
         self._lwd_up_post_recvs(scheduler_output)
+        ttft.local.mute = not get_tp_group().is_first_rank
+        ttft.role = (f"cloud:dp{self.vllm_config.parallel_config.data_parallel_index}"
+                     f":tp{get_tensor_model_parallel_rank()}:worker")
 
         if self._lwd_is_early_recv_endpoint:
-            lwd_get_data_plane().wait_up_wire()
+            with ttft.span("up_wire"):
+                lwd_get_data_plane().wait_up_wire()
 
         # finished_req_ids releases runner and host-stage request state.
         if scheduler_output.finished_req_ids:
             self._lwd_cloud_flush_finished(scheduler_output.finished_req_ids)
 
         lwd_get_data_plane().poll_completions()  # lazy keepalive reap
-        return super().execute_model(scheduler_output)
+        with ttft.span("execute", scheduler_output.total_num_scheduled_tokens, enabled=not ttft.local.mute):
+            return super().execute_model(scheduler_output)
 
     def _lwd_up_post_recvs(self, scheduler_output: SchedulerOutput) -> None:
         """Apply abort notices carried by normal or abort-only scheduler batches."""
@@ -568,6 +574,9 @@ class LwdCloudWorker(LwdWorkerBase):
     def _early_recv_drop_locked(self, connection: ConnectionId) -> None:
         """Invalidate one connection's logical ledger; caller holds the lock."""
         self._early_recv_dropping.add(connection)
+        for stale in (*self._early_recv_pending, *self._early_recv_futures):
+            if stale[0] == connection:
+                ttft.mark(stale, "recv_drop", done=True)
         for key in list(self._early_recv_pending):
             if key[0] == connection:
                 self._early_recv_pending.pop(key, None)
@@ -644,6 +653,8 @@ class LwdCloudWorker(LwdWorkerBase):
         """Link-class transport failures stay transient (the peer is coming
         back, no failed marking); application errors keep the permanent
         failure path."""
+        ttft.mark((connection, LwdChannelType.UP, seqno), "recv_error", done=True)
+        ttft.metric("recv_fail", 1, (connection, seqno, type(exc).__name__))
         if _link_error_cause(exc) is not None:
             self._lwd_link_error_early_recv(connection, seqno, exc)
         else:
@@ -745,6 +756,7 @@ class LwdCloudWorker(LwdWorkerBase):
                 return
             # A new session may reuse old sequence numbers while the old D2H
             # receives drain. Keep its hint queued, but never submit it yet.
+            ttft.begin(key, "recv_queue", fields.num_tokens)
             self._early_recv_pending[key] = hint
         self._early_recv_pump()
 
@@ -826,6 +838,7 @@ class LwdCloudWorker(LwdWorkerBase):
             try:
                 future = self._lwd_submit_early_recv(fields)
             except LwdHostStageSlotBusy:
+                ttft.metric("slot_busy", 1, key)
                 with self._early_recv_lock:
                     self._early_recv_reserved.discard(key)
                     if (
@@ -842,6 +855,7 @@ class LwdCloudWorker(LwdWorkerBase):
                     self._early_recv_reserved.discard(key)
                     if self._early_recv_current_key == key:
                         self._early_recv_current_key = None
+                ttft.mark(key, "submit_fail", done=True)
                 self._lwd_fail_early_recv_connection(fields.connection, fields.seqno, exc)
                 blocked.add(fields.connection)
                 continue
@@ -857,8 +871,10 @@ class LwdCloudWorker(LwdWorkerBase):
                     retire_future = True
                 else:
                     self._early_recv_futures[key] = future
+                    ttft.mark(key, "recv_posted")
                     inflight = len(self._early_recv_futures)
                     queued = len(self._early_recv_pending)
+                    ttft.metric("recv_queued", queued, (key, inflight))
                 if self._early_recv_current_key == key:
                     self._early_recv_current_key = None
             if retire_future:
@@ -922,12 +938,14 @@ class LwdCloudWorker(LwdWorkerBase):
                     blocked.add(connection)
                     continue
                 future.result()
+                ttft.mark(key, "wire_done", once=True)
                 if not future.staged_done():
                     blocked.add(connection)
                     continue
                 future.result()
                 stage_key = (connection, seqno)
                 published = stager.publish_received(stage_key)
+                ttft.mark(key, "staged", done=True)
                 stager.release_if_drained(stage_key)
                 arrived = [(req_id, offset + rows) for req_id, rows, offset in published]
                 future.release_device_tensor()
@@ -952,6 +970,7 @@ class LwdCloudWorker(LwdWorkerBase):
                     continue
                 self._early_recv_last_delivered[connection] = seqno
                 backlog = len(self._early_recv_report_pending)
+                ttft.metric("mq_backlog", backlog, key)
                 self._early_recv_report_pending.extend(reports)
             # Logged at generation, not delivery: the report may still be
             # parked by a full done MQ; ``backlog`` (reports already waiting
@@ -1014,6 +1033,7 @@ class LwdCloudWorker(LwdWorkerBase):
                 # this one-check contract with its 0.1s floor).
                 done_mq.enqueue(payload, timeout=0)
             except TimeoutError:
+                ttft.metric("mq_full", len(pending), (connection, seqno))
                 # One full MQ stalls the rest of this connection's reports
                 # (FIFO), but not other connections'. Re-queue and try again
                 # after the comm thread has consumed more hints.
@@ -1026,7 +1046,8 @@ class LwdCloudWorker(LwdWorkerBase):
 
     @torch.inference_mode()
     def sample_tokens(self, grammar_output: GrammarOutput) -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        output = super().sample_tokens(grammar_output)
+        with ttft.span("sample", enabled=get_tp_group().is_first_rank):
+            output = super().sample_tokens(grammar_output)
         # rank-replay DOWN: send the hidden packet (channel-async,
         # in-stream ordered). The executor output thread harvests each
         # connection's device meta behind its per-step ready event, keeping
@@ -1045,6 +1066,7 @@ class LwdCloudWorker(LwdWorkerBase):
                 req_ids = payload.req_ids
                 seqno = self._lwd_next_down_seqno(connection)
                 if connection in self._lwd_early_recv_connections:
+                    send_start = time.monotonic()
                     lwd_get_data_plane().submit_send(
                         LwdTransferRequest(
                             channel=LwdChannelType.DOWN,
@@ -1057,6 +1079,7 @@ class LwdCloudWorker(LwdWorkerBase):
                             seqno=seqno,
                         )
                     )
+                    ttft.ms("down_submit", send_start, (connection, seqno))
                 if not is_driver:
                     # Every rank advances the same seqno, but only TP0 returns
                     # C2E metadata through the executor's single output rank.

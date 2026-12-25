@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from vllm.lwd_logger import lwd_logger
+from vllm.lwd_ttft import ttft
 
 from vllm_ascend.distributed.lwd_data_plane.lwd_types import ConnectionId
 
@@ -570,7 +571,9 @@ class LwdHostStager:
             req = self._reqs.get(req_id)
             if req is None:
                 return False
+            old = req.consumed
             req.rewind_consumed(to_rows)
+            ttft.metric("rewind_rows", old - to_rows, (req_id, old, to_rows))
             return True
 
     def skip_consumed(self, req_id: str, to_rows: int) -> bool:
@@ -578,7 +581,9 @@ class LwdHostStager:
             req = self._reqs.get(req_id)
             if req is None:
                 return False
+            old = req.consumed
             req.skip_consumed(to_rows)
+            ttft.metric("skip_rows", to_rows - old, (req_id, old, to_rows))
             return True
 
     def abort_request(self, req_id: str) -> bool:

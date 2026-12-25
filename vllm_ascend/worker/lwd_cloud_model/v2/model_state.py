@@ -5,6 +5,7 @@ from typing import Any
 import numpy as np
 import torch
 from vllm.config import VllmConfig
+from vllm.lwd_ttft import ttft
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.worker.gpu.lwd.model_state import LwdCloudModelStateMixin
 from vllm.v1.worker.gpu.lwd.pinned_staging import LwdPinnedStaging
@@ -162,6 +163,7 @@ class LwdAscendCloudEngramModelState(LwdAscendCloudModelState, EngramModelState)
             num_prompt_tokens=np.asarray(req_states.prompt_len.np[req_indices]),
         )
 
+    @ttft.timed("engram_inputs")
     def prepare_engram_inputs(self, input_batch: AscendInputBatch, req_states: RequestState) -> dict[str, Any]:
         engram = self.lwd_engram_inputs
         padded_tokens = input_batch.num_tokens_after_padding

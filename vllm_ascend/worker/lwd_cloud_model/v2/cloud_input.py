@@ -4,6 +4,7 @@ from typing import Any
 
 import torch
 from vllm.config import VllmConfig
+from vllm.lwd_ttft import ttft
 from vllm.config.lwd import LwdConnectionId
 from vllm.distributed.parallel_state import get_pcp_group, get_tp_group
 from vllm.v1.worker.gpu.lwd.cloud_input import (
@@ -108,6 +109,7 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
             return ranks[0]
         return self._up_src_ranks[connection]
 
+    @ttft.timed("harvest_window")
     def _harvest_window(
         self,
         plan: list[LwdPromptWindow],
@@ -175,6 +177,7 @@ class LwdAscendCloudInputAssembler(LwdCloudInputAssembler):
     def _elements_per_row(self) -> int:
         return self.up_payload_layout.bytes_per_token
 
+    @ttft.timed("stage_window")
     def stage_prompt_window(
         self,
         view: LwdCloudBatchView,

@@ -21,6 +21,7 @@ import torch.distributed as dist
 from vllm.distributed.parallel_state import get_pp_group, get_tp_group
 from vllm.forward_context import get_forward_context
 from vllm.lwd_logger import lwd_logger
+from vllm.lwd_ttft import ttft
 from vllm.v1.lwd_control.lwd_comm.lwd_id_adapter import parse_edge_id
 from vllm.v1.outputs import ModelRunnerOutput
 
@@ -375,6 +376,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             self._lwd_engram_staging("engram_window", torch.int64, engram.window_capacity),
         )
 
+    @ttft.timed("engram_inputs")
     def _get_engram_device_inputs(self) -> dict[str, torch.Tensor]:
         """Native Engram metadata plus this step's edge-provided prompt-row hashes."""
         inputs = super()._get_engram_device_inputs()
@@ -665,6 +667,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             self.lwd_engram_inputs.end_step()
         return super()._dummy_run(*args, **kwargs)
 
+    @ttft.timed("forward_host")
     def _model_forward(
         self,
         num_tokens_padded: int,
@@ -892,6 +895,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
                 plan.append(LwdPromptWindow(req_id, idx, start, rows))
         return plan
 
+    @ttft.timed("stage_window")
     def _lwd_stage_window(
         self,
         stager: LwdHostStager,
@@ -1112,6 +1116,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
             non_blocking=True,
         )
 
+    @ttft.timed("inject")
     def _lwd_inject_remote_embeds(
         self,
         dev: torch.Tensor | None,
@@ -1272,6 +1277,7 @@ class LwdCloudModelRunner(LwdBaseModelRunner):
         return payload
 
     @torch.inference_mode()
+    @ttft.timed("down_pack")
     def _lwd_collect_down_payload(
         self,
         sample_hidden_states: torch.Tensor | None,
